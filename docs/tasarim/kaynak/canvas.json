@@ -1,0 +1,121 @@
+{
+  "v": 3,
+  "attachments": {},
+  "boards": {
+    "Baski.dc.html": {
+      "h": 800,
+      "radius": 12,
+      "title": "Bellek baskısı",
+      "w": 1280,
+      "x": 0,
+      "y": 920
+    },
+    "GtkHokka.dc.html": {
+      "h": 800,
+      "radius": 12,
+      "title": "GTK4 · Koyu tema, hokka açık",
+      "w": 1280,
+      "x": 1360,
+      "y": 2080
+    },
+    "GtkMain.dc.html": {
+      "h": 800,
+      "radius": 12,
+      "title": "GTK4 · Ana pencere",
+      "w": 1280,
+      "x": 0,
+      "y": 2080
+    },
+    "Kenar.dc.html": {
+      "h": 800,
+      "radius": 12,
+      "title": "Koyu tema ve kenar notları",
+      "w": 1280,
+      "x": 1360,
+      "y": 920
+    },
+    "Komut.dc.html": {
+      "h": 800,
+      "radius": 12,
+      "title": "Satır açık (⌘L)",
+      "w": 1280,
+      "x": 1360,
+      "y": 0
+    },
+    "Main.dc.html": {
+      "h": 800,
+      "radius": 12,
+      "title": "Ana pencere",
+      "w": 1280,
+      "x": 0,
+      "y": 0
+    },
+    "WinBaski.dc.html": {
+      "h": 800,
+      "radius": 8,
+      "title": "Windows 11 · Koyu tema, bellek baskısı",
+      "w": 1280,
+      "x": 1360,
+      "y": 3260
+    },
+    "WinMain.dc.html": {
+      "h": 800,
+      "radius": 8,
+      "title": "Windows 11 · Ana pencere",
+      "w": 1280,
+      "x": 0,
+      "y": 3260
+    }
+  },
+  "createdOnFiles": {
+    "at": "2026-11-28T18:06:22Z",
+    "v": 1
+  },
+  "designSystems": [],
+  "launch": {
+    "view": "canvas"
+  },
+  "noteOrder": [
+    "macos",
+    "gtk",
+    "win"
+  ],
+  "notes": {
+    "gtk": {
+      "kind": "title1",
+      "maxW": 2640,
+      "text": "Linux · GTK4",
+      "w": 240,
+      "x": 0,
+      "y": 1840
+    },
+    "macos": {
+      "kind": "title1",
+      "maxW": 2640,
+      "text": "macOS · AppKit",
+      "w": 240,
+      "x": 0,
+      "y": -300
+    },
+    "win": {
+      "kind": "title1",
+      "maxW": 2640,
+      "text": "Windows 11 · WinUI 3",
+      "w": 240,
+      "x": 0,
+      "y": 3020
+    }
+  },
+  "order": [
+    "Main.dc.html",
+    "Komut.dc.html",
+    "Baski.dc.html",
+    "Kenar.dc.html",
+    "GtkMain.dc.html",
+    "GtkHokka.dc.html",
+    "WinMain.dc.html",
+    "WinBaski.dc.html"
+  ],
+  "pages": [],
+  "title": "Quill — macOS arayüzü"
+}

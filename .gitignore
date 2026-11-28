@@ -1,0 +1,10 @@
+# Build artifacts
+/build/
+*.o
+*.dSYM/
+
+# Original archive
+quill-paket.zip
+
+# macOS
+.DS_Store

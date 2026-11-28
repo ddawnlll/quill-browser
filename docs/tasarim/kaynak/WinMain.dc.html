@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Quill · Windows 11 ana pencere</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:#2B3A8C}a:hover{color:#1C2766}
+button{font:inherit}
+</style>
+</helmet>
+<div style="width: 1280px; height: 800px; display: flex; flex-direction: column; background: #F3F3F3; font-family: 'Segoe UI Variable Text', 'Segoe UI', Inter, system-ui, sans-serif; color: #1A1A1A; overflow: hidden">
+
+  <header style="height: 48px; flex-shrink: 0; display: flex; align-items: flex-start; background: #F3F3F3">
+    <div style="display: flex; align-items: center; gap: 10px; height: 48px; padding: 0 16px">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#2B3A8C" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20c4-1 9-6 14-14l2-2M14 6l4 4"></path></svg>
+      <span style="font-size: 12px">Quill</span>
+    </div>
+    <div style="flex: 1"></div>
+    <button aria-label="Hokka: 387 / 1024 MB" style="all: unset; cursor: pointer; display: flex; align-items: center; gap: 8px; height: 32px; margin: 8px 12px 0 0; padding: 0 10px; border-radius: 4px; background: #FBFBFB; border: 1px solid #E5E5E5; box-sizing: border-box">
+      <span style="font-size: 12px">Hokka</span>
+      <span style="display: flex; width: 56px; height: 4px; border-radius: 2px; overflow: hidden; background: #E0E0E0" aria-hidden="true">
+        <span style="width: 24.4%; background: #1A1A1A"></span>
+        <span style="width: 13.4%; background: #1A1A1A; opacity: 0.4"></span>
+      </span>
+      <span style="font-size: 12px; font-family: 'JetBrains Mono', monospace">387 MB</span>
+    </button>
+    <button aria-label="Simge durumuna küçült" style="all: unset; cursor: pointer; width: 46px; height: 32px; display: flex; align-items: center; justify-content: center; background: transparent"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10" stroke="#1A1A1A" stroke-width="1"></path></svg></button>
+    <button aria-label="Ekranı kapla" style="all: unset; cursor: pointer; width: 46px; height: 32px; display: flex; align-items: center; justify-content: center; background: transparent"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="0.5" y="0.5" width="9" height="9" rx="1.5" fill="none" stroke="#1A1A1A" stroke-width="1"></rect></svg></button>
+    <button aria-label="Kapat" style="all: unset; cursor: pointer; width: 46px; height: 32px; display: flex; align-items: center; justify-content: center; background: transparent"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10" stroke="#1A1A1A" stroke-width="1"></path></svg></button>
+  </header>
+
+  <div style="flex: 1; min-height: 0; display: flex">
+    <aside style="width: 280px; flex-shrink: 0; background: #F3F3F3; box-sizing: border-box; padding: 4px 6px 12px; display: flex; flex-direction: column; gap: 2px">
+      <div style="font-size: 12px; font-weight: 600; color: #616161; padding: 6px 10px 4px">Uyanık</div>
+      <button style="all: unset; cursor: pointer; display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 4px; background: #EAEAEA">
+        <span style="width: 3px; height: 26px; border-radius: 2px; background: #2B3A8C"></span>
+        <span style="flex: 1; min-width: 0">
+          <span style="display: block; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">Bırakmayı bilen tarayıcı</span>
+          <span style="display: block; font-size: 11px; color: #616161; font-family: 'JetBrains Mono', monospace">defter · 38 MB</span>
+        </span>
+      </button>
+      <button style="all: unset; cursor: pointer; display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 4px">
+        <span style="width: 3px; height: 26px; border-radius: 2px; background: #1A1A1A"></span>
+        <span style="flex: 1; min-width: 0">
+          <span style="display: block; font-size: 13px; font-weight: 500">Sohbet · #genel</span>
+          <span style="display: block; font-size: 11px; color: #616161; font-family: 'JetBrains Mono', monospace">canlı tut · 212 MB</span>
+        </span>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#2B3A8C" stroke-width="2" stroke-linecap="round" role="img" aria-label="Canlı tut" style="width: 16px; height: 16px"><circle cx="12" cy="5" r="2"></circle><path d="M12 7v14M5 13a7 7 0 0 0 14 0M8 11h8"></path></svg>
+      </button>
+
+      <div style="font-size: 12px; font-weight: 600; color: #616161; padding: 16px 10px 4px">Uykuda</div>
+      <button style="all: unset; cursor: pointer; display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 4px">
+        <span style="width: 3px; height: 26px; border-radius: 2px; background: #1A1A1A; opacity: 0.45"></span>
+        <span style="flex: 1; min-width: 0; color: #3D3D3D">
+          <span style="display: block; font-size: 13px">Konferans kaydı</span>
+          <span style="display: block; font-size: 11px; color: #616161; font-family: 'JetBrains Mono', monospace">donmuş · 96 MB</span>
+        </span>
+      </button>
+      <button style="all: unset; cursor: pointer; display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 4px">
+        <span style="width: 3px; height: 26px; border-radius: 2px; background: #1A1A1A; opacity: 0.45"></span>
+        <span style="flex: 1; min-width: 0; color: #3D3D3D">
+          <span style="display: block; font-size: 13px">aardappel/goose</span>
+          <span style="display: block; font-size: 11px; color: #616161; font-family: 'JetBrains Mono', monospace">donmuş · 41 MB</span>
+        </span>
+      </button>
+      <button style="all: unset; cursor: pointer; display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 4px">
+        <span style="width: 3px; height: 26px; border-radius: 2px; border: 1px dashed #8A8A8A; box-sizing: border-box"></span>
+        <span style="flex: 1; min-width: 0; color: #616161">
+          <span style="display: block; font-size: 13px; font-style: italic">Wu wei — kavram</span>
+          <span style="display: block; font-size: 11px; font-family: 'JetBrains Mono', monospace">diskte · 0 MB</span>
+        </span>
+      </button>
+
+      <div style="font-size: 12px; font-weight: 600; color: #616161; padding: 16px 10px 4px">Yalnızca adres</div>
+      <a href="#" style="color: #616161; text-decoration: none; font-size: 12px; padding: 5px 10px">· QuickJS-ng ölçümleri</a>
+      <a href="#" style="color: #616161; text-decoration: none; font-size: 12px; padding: 5px 10px">· libdatachannel README</a>
+
+      <div style="flex: 1"></div>
+      <div style="font-size: 11px; color: #616161; padding: 0 10px; line-height: 1.5">Sırada uyuyacak: <span style="color: #1A1A1A">aardappel/goose</span></div>
+    </aside>
+
+    <main style="flex: 1; min-width: 0; position: relative; background: #FBFBFB; border-top: 1px solid #E5E5E5; border-left: 1px solid #E5E5E5; border-top-left-radius: 8px">
+      <article style="padding: 56px 0 0">
+        <div style="max-width: 620px; margin: 0 auto; font-family: 'Source Serif 4', Georgia, serif; color: #1A1A1A">
+          <div style="font-family: Inter, sans-serif; font-size: 12px; color: #616161; margin-bottom: 14px">Defter · 26 Kasım 2026</div>
+          <h1 style="font-size: 40px; line-height: 1.12; font-weight: 600; margin: 0 0 20px">Bırakmayı bilen tarayıcı</h1>
+          <p style="font-size: 19px; line-height: 1.6; margin: 0 0 18px; color: #262626">Modern tarayıcılar her şeyi tutar ve ancak mecbur kalınca bırakır. Quill tersini yapar: bir şeyi bellekte tutmak gerekçe ister, bırakmak istemez.</p>
+          <p style="font-size: 19px; line-height: 1.6; margin: 0; color: #262626; width: 620px; height: 136px">Yaşayan tek şey görünen şeydir. Arka plandaki sekme donar, sonra diske iner, sonra yalnızca adresi kalır. Kenardaki şerit bunu saklamaz: mürekkep ne kadar koyuysa, sayfa o kadar uyanıktır.</p>
+        </div>
+      </article>
+
+      <div style="position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%); width: 640px; height: 44px; background: #FFFFFF; border: 1px solid #E5E5E5; border-bottom: 1px solid #868686; border-radius: 8px; box-shadow: 0 8px 16px rgba(0,0,0,0.14); display: flex; align-items: center; gap: 4px; padding: 0 6px; box-sizing: border-box">
+        <button aria-label="Geri" style="all: unset; cursor: pointer; width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; border-radius: 4px; color: #1A1A1A">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"></path></svg>
+        </button>
+        <button aria-label="İleri" style="all: unset; cursor: pointer; width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; border-radius: 4px; color: #A0A0A0">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"></path></svg>
+        </button>
+        <span style="width: 1px; height: 20px; background: #E5E5E5; margin: 0 6px"></span>
+        <span style="flex: 1; min-width: 0; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis"><span style="font-weight: 600">defter.dawnll.dev</span><span style="color: #616161"> / birakmayi-bilen-tarayici</span></span>
+        <span style="font-size: 11px; font-family: 'JetBrains Mono', monospace; color: #3D3D3D; background: #F0F0F0; border-radius: 5px; padding: 3px 7px; margin-left: 6px">Ctrl+L</span>
+      </div>
+    </main>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>
