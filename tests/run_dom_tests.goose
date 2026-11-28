@@ -1,0 +1,126 @@
+// Unit tests for Quill's indexed DOM, generational handles, compaction, and simplified tree builder.
+
+import std;
+import html from "../core/html";
+import dom from "../core/dom";
+import dom.builder;
+
+fn test_node_sizeof() {
+    let nsz = dom::node_sizeof();
+    let hsz = dom::handle_sizeof();
+    let ssz = dom::slot_sizeof();
+    let asz = dom::attr_sizeof();
+    print("sizeof(Node)=", nsz, " sizeof(Handle)=", hsz, " sizeof(SlotEntry)=", ssz, " sizeof(DomAttr)=", asz);
+    assert(nsz == 32);
+    assert(hsz == 8);
+    assert(ssz == 8);
+    assert(asz == 12);
+}
+
+fn test_string_interning() {
+    var doc = dom::Document {};
+    dom::init(doc);
+    let a = dom::intern(doc, "div");
+    let b = dom::intern(doc, "span");
+    let c = dom::intern(doc, "div");
+    let e = dom::intern(doc, "");
+    assert(a != 0);
+    assert(a != b);
+    assert(a == c);
+    assert(e == 0);
+    assert(dom::interned_str(doc, a) == "div");
+    assert(dom::interned_str(doc, b) == "span");
+    print("test_string_interning: PASS");
+}
+
+fn test_generational_handles_and_compaction() {
+    var doc = dom::Document {};
+    dom::init(doc);
+
+    let div1 = dom::create_element(doc, "div");
+    let p1 = dom::create_element(doc, "p");
+    let t1 = dom::create_text(doc, "first");
+    let div2 = dom::create_element(doc, "div");
+    let p2 = dom::create_element(doc, "p");
+    let t2 = dom::create_text(doc, "second");
+
+    dom::append_child(doc, doc.root_handle, div1);
+    dom::append_child(doc, div1, p1);
+    dom::append_child(doc, p1, t1);
+    dom::append_child(doc, doc.root_handle, div2);
+    dom::append_child(doc, div2, p2);
+    dom::append_child(doc, p2, t2);
+
+    assert(doc.live_count == 7); // root + 6 nodes
+    assert(dom::is_valid(doc, div1));
+    assert(dom::is_valid(doc, div2));
+
+    // Delete div1 subtree (3 nodes: div1, p1, t1)
+    let removed = dom::remove_subtree(doc, div1);
+    assert(removed);
+    assert(doc.live_count == 4);
+
+    // Old handles to deleted subtree must be invalid
+    assert(!dom::is_valid(doc, div1));
+    assert(!dom::is_valid(doc, p1));
+    assert(!dom::is_valid(doc, t1));
+
+    // Reallocate a new node: reuses freed slot with bumped generation (ABA protection!)
+    let reused = dom::create_element(doc, "section");
+    dom::append_child(doc, doc.root_handle, reused);
+    assert(dom::is_valid(doc, reused));
+    // Old handle `div1` (even if its slot_id was reused!) MUST remain invalid due to generation mismatch
+    assert(!dom::is_valid(doc, div1));
+    assert(!dom::is_valid(doc, p1));
+    assert(!dom::is_valid(doc, t1));
+    if reused.slot_id == t1.slot_id || reused.slot_id == p1.slot_id || reused.slot_id == div1.slot_id {
+        assert(reused.generation > 1);
+    }
+
+    // Compact the dense array: live nodes move to lower indices, slots[] updated, Handles stay valid!
+    let pre_dense_len = doc.nodes.len;
+    let pre_div2_idx = dom::resolve(doc, div2);
+    dom::compact(doc);
+
+    assert(doc.nodes.len == doc.live_count);
+    assert(doc.nodes.len < pre_dense_len);
+    assert(dom::hole_ratio(doc) == 0.0);
+
+    // div2 moved to a lower dense index, yet the SAME external Handle still resolves to it!
+    let post_div2_idx = dom::resolve(doc, div2);
+    assert(post_div2_idx != dom::NONE);
+    assert(post_div2_idx < pre_div2_idx);
+    assert(dom::interned_str(doc, doc.nodes[post_div2_idx].tag) == "div");
+
+    let post_t2_idx = dom::resolve(doc, t2);
+    assert(post_t2_idx != dom::NONE);
+    assert(dom::node_text(doc, post_t2_idx) == "second");
+
+    // Stale handles still invalid after compaction
+    assert(!dom::is_valid(doc, div1));
+    assert(!dom::is_valid(doc, p1));
+    assert(!dom::is_valid(doc, t1));
+
+    print("test_generational_handles_and_compaction: PASS");
+}
+
+fn test_simplified_tree_builder() {
+    var doc = dom::Document {};
+    let sample = "<!DOCTYPE html><html><head><title>Quill</title></head><body><div id=\"main\"><p>Hello &amp; welcome!<br>Line 2</p></div></body></html>";
+    builder::build_document(sample, doc);
+
+    assert(doc.live_count > 8);
+    var txt: u8[>..] = [];
+    builder::extract_text(doc, txt);
+    assert(find(txt, "Hello & welcome!") >= 0);
+    assert(find(txt, "Line 2") >= 0);
+    print("test_simplified_tree_builder: PASS (live_nodes=", doc.live_count, ", mem=", dom::memory_bytes(doc), " B)");
+}
+
+fn main() {
+    test_node_sizeof();
+    test_string_interning();
+    test_generational_handles_and_compaction();
+    test_simplified_tree_builder();
+    print("ALL DOM TESTS PASSED");
+}
