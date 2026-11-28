@@ -102,6 +102,26 @@ fn token_matches(
         return html::span_slice(text, tok.name) == tmp1;
     }
 
+    if kind_str == "ProcessingInstruction" {
+        match tok.kind {
+            ProcessingInstruction => {},
+            _ => { return false; },
+        }
+        let e1 = e0.next;
+        guard e1 else { return false; }
+        let s1, ok1 = json::as_string(e1);
+        guard ok1 else { return false; }
+        maybe_unescape(s1, double_escaped, tmp1);
+        if html::span_slice(text, tok.name) != tmp1 { return false; }
+
+        let e2 = e1.next;
+        guard e2 else { return false; }
+        let s2, ok2 = json::as_string(e2);
+        guard ok2 else { return false; }
+        maybe_unescape(s2, double_escaped, tmp2);
+        return html::span_slice(text, tok.public_id) == tmp2;
+    }
+
     if kind_str == "EndTag" {
         match tok.kind {
             EndTag => {},

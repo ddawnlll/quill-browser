@@ -34,6 +34,7 @@ enum TokenKind {
     StartTag,
     EndTag,
     Comment,
+    ProcessingInstruction,
     Character,
     Eof,
 }
@@ -90,6 +91,11 @@ enum State {
     AfterAttributeValueQuoted,
     SelfClosingStartTag,
     BogusComment,
+    ProcessingInstructionTargetStart,
+    ProcessingInstructionTarget,
+    BeforeProcessingInstructionData,
+    ProcessingInstructionData,
+    ProcessingInstructionEnd,
     MarkupDeclarationOpen,
     CommentStart,
     CommentStartDash,
@@ -442,6 +448,25 @@ fn tokenize(
         });
     }
 
+    fn start_pi() {
+        cur_tag_name.clear();
+        cur_data.clear();
+    }
+
+    fn emit_current_pi() {
+        let ts = push_span(text, cur_tag_name);
+        let ds = push_span(text, cur_data);
+        tokens.push(Token {
+            kind: TokenKind.ProcessingInstruction,
+            name: ts,
+            public_id: ds,
+            system_id: span_null(),
+            attr_start: 0,
+            attr_len: 0,
+            flag: false,
+        });
+    }
+
     fn start_doctype(quirks: bool) {
         cur_dt_name_set = false;
         cur_dt_name.clear();
@@ -639,9 +664,7 @@ fn tokenize(
                     pos = cur_start;
                     state = State.TagName;
                 } else if c == '?' {
-                    start_comment();
-                    pos = cur_start;
-                    state = State.BogusComment;
+                    state = State.ProcessingInstructionTargetStart;
                 } else if c == EOF {
                     emit_char('<');
                     emit_eof();
@@ -1324,6 +1347,102 @@ fn tokenize(
                     push_cp(cur_data, REPLACEMENT_CHAR);
                 } else {
                     push_cp(cur_data, c);
+                }
+            },
+
+            ProcessingInstructionTargetStart => {
+                let cur_start = pos;
+                let c, next_pos = decode_cp(input, pos);
+                pos = next_pos;
+                if is_ascii_alpha(c) {
+                    start_pi();
+                    pos = cur_start;
+                    state = State.ProcessingInstructionTarget;
+                } else if c == EOF {
+                    emit_eof();
+                    return;
+                } else {
+                    start_comment();
+                    push_cp(cur_data, '?');
+                    pos = cur_start;
+                    state = State.BogusComment;
+                }
+            },
+
+            ProcessingInstructionTarget => {
+                let c, next_pos = decode_cp(input, pos);
+                pos = next_pos;
+                if is_ascii_ws(c) {
+                    state = State.BeforeProcessingInstructionData;
+                } else if c == '?' {
+                    state = State.ProcessingInstructionEnd;
+                } else if c == '>' {
+                    state = State.Data;
+                    emit_current_pi();
+                } else if c == 0 {
+                    push_cp(cur_tag_name, REPLACEMENT_CHAR);
+                } else if c == EOF {
+                    emit_eof();
+                    return;
+                } else {
+                    push_cp(cur_tag_name, c);
+                }
+            },
+
+            BeforeProcessingInstructionData => {
+                let cur_start = pos;
+                let c, next_pos = decode_cp(input, pos);
+                pos = next_pos;
+                if is_ascii_ws(c) {
+                    // ignore
+                } else if c == '?' {
+                    state = State.ProcessingInstructionEnd;
+                } else if c == '>' {
+                    state = State.Data;
+                    emit_current_pi();
+                } else if c == EOF {
+                    emit_eof();
+                    return;
+                } else {
+                    pos = cur_start;
+                    state = State.ProcessingInstructionData;
+                }
+            },
+
+            ProcessingInstructionData => {
+                let c, next_pos = decode_cp(input, pos);
+                pos = next_pos;
+                if c == '?' {
+                    state = State.ProcessingInstructionEnd;
+                } else if c == '>' {
+                    state = State.Data;
+                    emit_current_pi();
+                } else if c == 0 {
+                    push_cp(cur_data, REPLACEMENT_CHAR);
+                } else if c == EOF {
+                    emit_eof();
+                    return;
+                } else {
+                    push_cp(cur_data, c);
+                }
+            },
+
+            ProcessingInstructionEnd => {
+                let cur_start = pos;
+                let c, next_pos = decode_cp(input, pos);
+                pos = next_pos;
+                if c == '>' {
+                    state = State.Data;
+                    emit_current_pi();
+                } else if c == '?' {
+                    push_cp(cur_data, '?');
+                } else if c == EOF {
+                    emit_eof();
+                    return;
+                } else {
+                    push_cp(cur_data, '?');
+                    pos = cur_start;
+                    state = State.ProcessingInstructionData;
                 }
             },
 
