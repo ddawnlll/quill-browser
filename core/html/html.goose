@@ -4,6 +4,7 @@
 namespace html;
 
 import std;
+import .entities;
 
 let SPAN_NULL: u32 = 0xFFFFFFFF;
 let EOF: i32 = -1;
@@ -173,6 +174,39 @@ fn decode_cp(input: const u8[:], pos: i64) -> i32, i64 {
 
 fn is_ascii_alpha(c: i32) -> bool {
     (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+fn is_ascii_digit(c: i32) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn is_ascii_alnum(c: i32) -> bool {
+    is_ascii_alpha(c) || is_ascii_digit(c)
+}
+
+fn hex_val(c: i32) -> i32 {
+    if c >= '0' && c <= '9' { return c - '0'; }
+    if c >= 'a' && c <= 'f' { return 10 + (c - 'a'); }
+    if c >= 'A' && c <= 'F' { return 10 + (c - 'A'); }
+    return -1;
+}
+
+// WHATWG 13.2.5.80 Numeric character reference end state table (0x80..0x9F).
+let WIN1252_MAP: u32[32] = [
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+];
+
+fn remap_numeric_char_ref(cp: i32) -> i32 {
+    if cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        return REPLACEMENT_CHAR;
+    }
+    if cp >= 0x80 && cp <= 0x9F {
+        return WIN1252_MAP[cp - 0x80] as! i32;
+    }
+    return cp;
 }
 
 fn is_ascii_upper(c: i32) -> bool {
@@ -433,14 +467,93 @@ fn tokenize(
         });
     }
 
+    fn flush_ref_cp(in_attr: bool, cp: i32) {
+        if in_attr { push_cp(cur_attr_val, cp); } else { emit_char(cp); }
+    }
+
+    fn flush_ref_bytes(in_attr: bool, s: const u8[:]) {
+        if in_attr { cur_attr_val.append(s); } else { emit_chars(s); }
+    }
+
+    // WHATWG 13.2.5.72 - 13.2.5.80 Character reference states.
+    // Called immediately after '&' has been consumed.
+    fn consume_char_ref(in_attr: bool) {
+        if pos >= input.len {
+            flush_ref_cp(in_attr, '&');
+            return;
+        }
+        let first = input[pos] as i32;
+        if first == '#' {
+            temp_buf.clear();
+            temp_buf.push('&');
+            temp_buf.push('#');
+            pos++;
+            var is_hex = false;
+            if pos < input.len && (input[pos] == 'x' || input[pos] == 'X') {
+                is_hex = true;
+                temp_buf.push(input[pos]);
+                pos++;
+            }
+            var code: i32 = 0;
+            var has_digits = false;
+            if is_hex {
+                while pos < input.len {
+                    let hv = hex_val(input[pos]);
+                    if hv < 0 { break; }
+                    has_digits = true;
+                    if code < 0x110000 { code = code * 16 + hv; }
+                    pos++;
+                }
+            } else {
+                while pos < input.len {
+                    let b = input[pos] as i32;
+                    if b < '0' || b > '9' { break; }
+                    has_digits = true;
+                    if code < 0x110000 { code = code * 10 + (b - '0'); }
+                    pos++;
+                }
+            }
+            if !has_digits {
+                flush_ref_bytes(in_attr, temp_buf);
+                return;
+            }
+            if pos < input.len && input[pos] == ';' {
+                pos++;
+            }
+            flush_ref_cp(in_attr, remap_numeric_char_ref(code));
+            return;
+        }
+
+        if is_ascii_alnum(first) {
+            let mlen, cp1, cp2 = entities::lookup(input, pos);
+            if mlen > 0 {
+                let ended_semi = input[pos + mlen - 1] == ';';
+                if in_attr && !ended_semi && pos + mlen < input.len {
+                    let next_b = input[pos + mlen] as i32;
+                    if next_b == '=' || is_ascii_alnum(next_b) {
+                        flush_ref_cp(in_attr, '&');
+                        flush_ref_bytes(in_attr, input[pos..pos + mlen]);
+                        pos += mlen;
+                        return;
+                    }
+                }
+                pos += mlen;
+                flush_ref_cp(in_attr, cp1);
+                if cp2 != 0 { flush_ref_cp(in_attr, cp2); }
+                return;
+            }
+        }
+
+        flush_ref_cp(in_attr, '&');
+    }
+
     loop {
         match state {
             Data => {
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if c == '&' {
-                    // Phase 1: character references not yet implemented
-                    emit_char('&');
+                    consume_char_ref(false);
                 } else if c == '<' {
                     state = State.TagOpen;
                 } else if c == 0 {
@@ -457,7 +570,7 @@ fn tokenize(
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if c == '&' {
-                    emit_char('&');
+                    consume_char_ref(false);
                 } else if c == '<' {
                     state = State.RCDATALessThanSign;
                 } else if c == 0 {
@@ -1112,7 +1225,7 @@ fn tokenize(
                 if c == '"' {
                     state = State.AfterAttributeValueQuoted;
                 } else if c == '&' {
-                    push_cp(cur_attr_val, '&');
+                    consume_char_ref(true);
                 } else if c == 0 {
                     push_cp(cur_attr_val, REPLACEMENT_CHAR);
                 } else if c == EOF {
@@ -1129,7 +1242,7 @@ fn tokenize(
                 if c == '\'' {
                     state = State.AfterAttributeValueQuoted;
                 } else if c == '&' {
-                    push_cp(cur_attr_val, '&');
+                    consume_char_ref(true);
                 } else if c == 0 {
                     push_cp(cur_attr_val, REPLACEMENT_CHAR);
                 } else if c == EOF {
@@ -1146,7 +1259,7 @@ fn tokenize(
                 if is_ascii_ws(c) {
                     state = State.BeforeAttributeName;
                 } else if c == '&' {
-                    push_cp(cur_attr_val, '&');
+                    consume_char_ref(true);
                 } else if c == '>' {
                     state = State.Data;
                     emit_current_tag();
