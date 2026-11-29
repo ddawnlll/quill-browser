@@ -1,0 +1,3 @@
+profile,tabs,proc_count,renderer_count,total_rss_mb,browser_rss_mb,gpu_rss_mb,renderer_rss_mb
+default,10,19.0,15.0,2117.54,236.81,99.33,1664.48
+policy,10,10.0,6.0,1204.41,227.26,97.09,764.19
