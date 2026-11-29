@@ -5,6 +5,7 @@
 namespace style;
 
 import std;
+import os;
 import css;
 import colors;
 import selector;
@@ -1232,6 +1233,18 @@ fn cascade_layer(origin: u8, important: bool, is_inline: bool) -> u8 {
     return if important { 4 } else { 1 };
 }
 
+struct StyleProfile {
+    enabled: bool,
+    css_parse_ns: i64,
+    dom_index_ns: i64,
+    selector_match_ns: i64,
+    cascade_resolve_ns: i64,
+    intern_style_ns: i64,
+    total_rules: i64,
+    univ_rules: i64,
+    match_stats: selector::MatchStats,
+}
+
 fn collect_bucket_matches(
     eng: StyleEngine&,
     sels: selector::SelectorPool&,
@@ -1240,21 +1253,29 @@ fn collect_bucket_matches(
     elem: u32,
     head: u32,
     want_hash: u32,
-    out: MatchedRule[>..]&
+    out: MatchedRule[>..]&,
+    prof: StyleProfile&
 ) {
     var ridx = head;
     while ridx != NONE {
         let r = eng.rules[ridx];
         let csel = sels.complexes[r.complex_idx];
-        if csel.key_hash == want_hash && selector::match_complex(sels, doc, didx, elem, csel) {
-            out.push(MatchedRule {
-                rule_idx: ridx,
-                spec_a: csel.spec_a,
-                spec_b: csel.spec_b,
-                spec_c: csel.spec_c,
-                order: r.order,
-                origin: r.origin,
-            });
+        if csel.key_hash == want_hash {
+            let matched = if prof.enabled {
+                selector::match_complex_profiled(sels, doc, didx, elem, csel, prof.match_stats)
+            } else {
+                selector::match_complex(sels, doc, didx, elem, csel)
+            };
+            if matched {
+                out.push(MatchedRule {
+                    rule_idx: ridx,
+                    spec_a: csel.spec_a,
+                    spec_b: csel.spec_b,
+                    spec_c: csel.spec_c,
+                    order: r.order,
+                    origin: r.origin,
+                });
+            }
         }
         ridx = r.next_in_bucket;
     }
@@ -1266,19 +1287,20 @@ fn collect_matching_rules(
     doc: dom::Document&,
     didx: selector::DomIndex&,
     elem: u32,
-    out: MatchedRule[>..]&
+    out: MatchedRule[>..]&,
+    prof: StyleProfile&
 ) {
     out.clear();
     // 1. Tag bucket
     let tag = dom::interned_str(doc, doc.nodes[elem].tag);
     let th = selector::fnv1a_32_lower(tag);
-    collect_bucket_matches(eng, sels, doc, didx, elem, eng.tag_heads[(th & BUCKET_MASK) as! i64], th, out);
+    collect_bucket_matches(eng, sels, doc, didx, elem, eng.tag_heads[(th & BUCKET_MASK) as! i64], th, out, prof);
 
     // 2. ID bucket
     let idv, has_id = selector::get_attr_value(doc, elem, "id");
     if has_id && idv.len > 0 {
         let ih = selector::fnv1a_32(idv);
-        collect_bucket_matches(eng, sels, doc, didx, elem, eng.id_heads[(ih & BUCKET_MASK) as! i64], ih, out);
+        collect_bucket_matches(eng, sels, doc, didx, elem, eng.id_heads[(ih & BUCKET_MASK) as! i64], ih, out, prof);
     }
 
     // 3. Class buckets (split whitespace-separated classes)
@@ -1291,7 +1313,7 @@ fn collect_matching_rules(
             while i < clsv.len && !(clsv[i] == ' ' || clsv[i] == '\t' || clsv[i] == '\n' || clsv[i] == '\r' || clsv[i] == 0x0C) { i++; }
             if i > s {
                 let ch = selector::fnv1a_32(clsv[s..i]);
-                collect_bucket_matches(eng, sels, doc, didx, elem, eng.class_heads[(ch & BUCKET_MASK) as! i64], ch, out);
+                collect_bucket_matches(eng, sels, doc, didx, elem, eng.class_heads[(ch & BUCKET_MASK) as! i64], ch, out, prof);
             }
         }
     }
@@ -1301,7 +1323,12 @@ fn collect_matching_rules(
         let ridx = eng.univ_rules[ui];
         let r = eng.rules[ridx];
         let csel = sels.complexes[r.complex_idx];
-        if selector::match_complex(sels, doc, didx, elem, csel) {
+        let matched = if prof.enabled {
+            selector::match_complex_profiled(sels, doc, didx, elem, csel, prof.match_stats)
+        } else {
+            selector::match_complex(sels, doc, didx, elem, csel)
+        };
+        if matched {
             out.push(MatchedRule {
                 rule_idx: ridx,
                 spec_a: csel.spec_a,
@@ -1480,9 +1507,13 @@ fn resolve_elem_style(
     parent_style: ComputedStyle,
     parent_scope: u32,
     root_font_size: f64,
-    matched_buf: MatchedRule[>..]&
+    matched_buf: MatchedRule[>..]&,
+    prof: StyleProfile&
 ) -> ComputedStyle, u32 {
-    collect_matching_rules(eng, sels, doc, didx, elem, matched_buf);
+    let tm0 = if prof.enabled { clock_ns() } else { 0 };
+    collect_matching_rules(eng, sels, doc, didx, elem, matched_buf, prof);
+    if prof.enabled { prof.selector_match_ns += clock_ns() - tm0; }
+    let tc0 = if prof.enabled { clock_ns() } else { 0 };
 
     // Parse inline style="..." if present
     var inline_decls: InlineDecl[>..] = [];
@@ -2338,6 +2369,7 @@ fn resolve_elem_style(
     s.border_top_style = bst[0]; s.border_right_style = bst[1]; s.border_bottom_style = bst[2]; s.border_left_style = bst[3];
     s.border_top_color = bcol[0]; s.border_right_color = bcol[1]; s.border_bottom_color = bcol[2]; s.border_left_color = bcol[3];
 
+    if prof.enabled { prof.cascade_resolve_ns += clock_ns() - tc0; }
     return s, my_scope;
 }
 
@@ -2377,7 +2409,8 @@ recursive fn style_subtree(
     parent_scope: u32,
     root_fs: f64&,
     matched_buf: MatchedRule[>..]&,
-    elem_count: i64&
+    elem_count: i64&,
+    prof: StyleProfile&
 ) {
     let nd = doc.nodes[nid];
     var my_style = parent_style;
@@ -2385,7 +2418,7 @@ recursive fn style_subtree(
 
     if nd.kind == dom::KIND_ELEMENT {
         elem_count++;
-        let resolved, scope = resolve_elem_style(eng, sels, table, doc, didx, nid, parent_style, parent_scope, root_fs, matched_buf);
+        let resolved, scope = resolve_elem_style(eng, sels, table, doc, didx, nid, parent_style, parent_scope, root_fs, matched_buf, prof);
         my_style = resolved;
         my_scope = scope;
         if root_fs == 0.0 {
@@ -2394,46 +2427,56 @@ recursive fn style_subtree(
                 root_fs = my_style.font_size;
             }
         }
+        let ti0 = if prof.enabled { clock_ns() } else { 0 };
         let sid = intern_style(table, my_style);
+        if prof.enabled { prof.intern_style_ns += clock_ns() - ti0; }
         doc.nodes[nid].style = sid;
     }
 
     var c = nd.first_child;
     while c != dom::NONE {
-        style_subtree(eng, sels, table, doc, didx, c, my_style, my_scope, root_fs, matched_buf, elem_count);
+        style_subtree(eng, sels, table, doc, didx, c, my_style, my_scope, root_fs, matched_buf, elem_count, prof);
         c = doc.nodes[c].next_sibling;
     }
 }
 
-// Compute styles for all elements in `doc` (UA stylesheet + extra_css + inline <style> tags).
-// Returns total number of styled elements.
-fn compute_styles(doc: dom::Document&, extra_css: const u8[:], table: StyleTable&) -> i64 {
+fn compute_styles_profiled(doc: dom::Document&, extra_css: const u8[:], table: StyleTable&, prof: StyleProfile&) -> i64 {
     init_table(table);
     var eng = StyleEngine {};
     var sels = selector::SelectorPool {};
     init_engine(eng);
 
-    // 1. UA stylesheet
+    let tp0 = if prof.enabled { clock_ns() } else { 0 };
     add_stylesheet(eng, sels, UA_CSS, ORIGIN_UA);
-
-    // 2. External author CSS (if any)
     if extra_css.len > 0 {
         add_stylesheet(eng, sels, extra_css, ORIGIN_AUTHOR);
     }
-
-    // 3. Inline <style> elements from the DOM
     var inline_sheets: u8[>..] = [];
     collect_style_elements(doc, doc.root_dense, inline_sheets);
     if inline_sheets.len > 0 {
         add_stylesheet(eng, sels, inline_sheets, ORIGIN_AUTHOR);
     }
+    if prof.enabled {
+        prof.css_parse_ns = clock_ns() - tp0;
+        prof.total_rules = eng.rules.len;
+        prof.univ_rules = eng.univ_rules.len;
+    }
 
-    // 4. Build O(1) sibling index & traverse top-down
+    let td0 = if prof.enabled { clock_ns() } else { 0 };
     var didx = selector::DomIndex {};
     selector::build_dom_index(doc, didx);
+    if prof.enabled { prof.dom_index_ns = clock_ns() - td0; }
+
     var matched_buf: MatchedRule[>..] = [];
     var root_fs: f64 = 0.0;
     var elem_count: i64 = 0;
-    style_subtree(eng, sels, table, doc, didx, doc.root_dense, initial_style(), 0, root_fs, matched_buf, elem_count);
+    style_subtree(eng, sels, table, doc, didx, doc.root_dense, initial_style(), 0, root_fs, matched_buf, elem_count, prof);
     return elem_count;
+}
+
+// Compute styles for all elements in `doc` (UA stylesheet + extra_css + inline <style> tags).
+// Returns total number of styled elements.
+fn compute_styles(doc: dom::Document&, extra_css: const u8[:], table: StyleTable&) -> i64 {
+    var prof = default<StyleProfile>();
+    return compute_styles_profiled(doc, extra_css, table, prof);
 }

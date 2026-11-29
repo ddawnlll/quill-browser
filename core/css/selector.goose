@@ -895,6 +895,77 @@ recursive fn match_complex_at(pool: SelectorPool&, doc: dom::Document&, idx: Dom
     }
 }
 
+struct MatchStats {
+    candidates_tested: i64,
+    candidates_matched: i64,
+    rightmost_passed_with_anc: i64, // rightmost compound matched AND selector has ancestor combinator
+    ancestor_walk_steps: i64,       // parent hops in Descendant/Child combinators
+    ancestor_rejected: i64,         // rightmost passed, ancestor walk failed (Bloom filter target!)
+}
+
+recursive fn match_complex_at_stats(pool: SelectorPool&, doc: dom::Document&, idx: DomIndex&, elem: u32, csel: ComplexSel, ci: i64, st: MatchStats&) -> bool {
+    let comp = pool.compounds[csel.comp_start + ci];
+    if !match_compound(pool, doc, idx, elem, comp) { return false; }
+    if ci == 0 { return true; }
+
+    match comp.comb_to_prev {
+        Child => {
+            let p = doc.nodes[elem].parent;
+            st.ancestor_walk_steps++;
+            if p == NONE || doc.nodes[p].kind != dom::KIND_ELEMENT { return false; }
+            return match_complex_at_stats(pool, doc, idx, p, csel, ci - 1, st);
+        },
+        Descendant => {
+            var p = doc.nodes[elem].parent;
+            while p != NONE && doc.nodes[p].kind == dom::KIND_ELEMENT {
+                st.ancestor_walk_steps++;
+                if match_complex_at_stats(pool, doc, idx, p, csel, ci - 1, st) { return true; }
+                p = doc.nodes[p].parent;
+            }
+            return false;
+        },
+        NextSibling => {
+            let prev = idx.prev_elem[elem];
+            if prev == NONE { return false; }
+            return match_complex_at_stats(pool, doc, idx, prev, csel, ci - 1, st);
+        },
+        SubsequentSibling => {
+            var prev = idx.prev_elem[elem];
+            while prev != NONE {
+                if match_complex_at_stats(pool, doc, idx, prev, csel, ci - 1, st) { return true; }
+                prev = idx.prev_elem[prev];
+            }
+            return false;
+        },
+        None => { return true; },
+    }
+}
+
+fn match_complex_profiled(pool: SelectorPool&, doc: dom::Document&, idx: DomIndex&, elem: u32, csel: ComplexSel, st: MatchStats&) -> bool {
+    st.candidates_tested++;
+    if csel.comp_len == 0 { return false; }
+    let last_ci = (csel.comp_len as! i64) - 1;
+    let right_comp = pool.compounds[csel.comp_start + last_ci];
+    if !match_compound(pool, doc, idx, elem, right_comp) { return false; }
+    if last_ci == 0 {
+        st.candidates_matched++;
+        return true;
+    }
+    var has_anc = false;
+    match right_comp.comb_to_prev {
+        Descendant, Child => { has_anc = true; },
+        _ => {},
+    }
+    if has_anc { st.rightmost_passed_with_anc++; }
+    let ok = match_complex_at_stats(pool, doc, idx, elem, csel, last_ci, st);
+    if ok {
+        st.candidates_matched++;
+    } else if has_anc {
+        st.ancestor_rejected++;
+    }
+    return ok;
+}
+
 recursive fn match_complex(pool: SelectorPool&, doc: dom::Document&, idx: DomIndex&, elem: u32, csel: ComplexSel) -> bool {
     if csel.comp_len == 0 { return false; }
     return match_complex_at(pool, doc, idx, elem, csel, (csel.comp_len as! i64) - 1);

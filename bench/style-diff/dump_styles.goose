@@ -231,6 +231,7 @@ fn main() {
     let html_path = argv[1];
     var extra_css: u8[>..] = [];
     var dump_path: const u8[:] = "";
+    var do_profile = false;
     var i: i64 = 2;
     while i < argv.len {
         if argv[i] == "--css" && i + 1 < argv.len {
@@ -245,6 +246,9 @@ fn main() {
         } else if argv[i] == "--dump" && i + 1 < argv.len {
             dump_path = argv[i + 1];
             i += 2;
+        } else if argv[i] == "--profile" {
+            do_profile = true;
+            i++;
         } else {
             i++;
         }
@@ -260,7 +264,9 @@ fn main() {
     builder::build_from_source(doc);
     let t1 = clock_ns();
     var table = style::StyleTable {};
-    let elem_count = style::compute_styles(doc, extra_css, table);
+    var prof = default<style::StyleProfile>();
+    prof.enabled = do_profile;
+    let elem_count = style::compute_styles_profiled(doc, extra_css, table, prof);
     let t2 = clock_ns();
 
     let parse_ms = ((t1 - t0) as f64) / 1000000.0;
@@ -268,13 +274,34 @@ fn main() {
     let unique = table.styles.len;
     let ratio = if elem_count > 0 { (unique as f64) / elem_count * 100.0 } else { 0.0 };
     let tbl_bytes = style::style_table_bytes(table);
+    let dom_bytes = doc.nodes.len * dom::node_sizeof() +
+                    doc.attrs.len * dom::attr_sizeof() +
+                    doc.text_buf.len +
+                    doc.slots.len * dom::slot_sizeof() +
+                    doc.str_bytes.len + doc.str_spans.len * 16 + doc.str_buckets.len * 4;
 
     print("file: ", html_path, " (", doc.source_buf.len, " B, extra_css=", extra_css.len, " B)");
     print("dom_parse_ms: ", parse_ms);
     print("style_compute_ms: ", style_ms);
-    print("elements: ", elem_count);
+    print("nodes: ", doc.live_count, ", elements: ", elem_count);
     print("unique_styles: ", unique, " (", ratio, "% of elements)");
-    print("style_table_bytes: ", tbl_bytes, " (sizeof(ComputedStyle)=", style::computed_style_sizeof(), " B, sizeof(Node)=", dom::node_sizeof(), " B)");
+    print("dom_bytes: ", dom_bytes, ", source_bytes: ", doc.source_buf.len, ", style_table_bytes: ", tbl_bytes);
+    print("total_dom_plus_style_bytes: ", dom_bytes + doc.source_buf.len + tbl_bytes);
+
+    if do_profile {
+        print("--- STYLE PROFILE ---");
+        print("  rules: ", prof.total_rules, " (universal: ", prof.univ_rules, ")");
+        print("  css_parse_ms:       ", ((prof.css_parse_ns as f64) / 1000000.0));
+        print("  dom_index_ms:       ", ((prof.dom_index_ns as f64) / 1000000.0));
+        print("  selector_match_ms:  ", ((prof.selector_match_ns as f64) / 1000000.0));
+        print("  cascade_resolve_ms: ", ((prof.cascade_resolve_ns as f64) / 1000000.0));
+        print("  intern_style_ms:    ", ((prof.intern_style_ns as f64) / 1000000.0));
+        print("  candidates_tested:          ", prof.match_stats.candidates_tested);
+        print("  candidates_matched:         ", prof.match_stats.candidates_matched);
+        print("  rightmost_passed_with_anc:  ", prof.match_stats.rightmost_passed_with_anc);
+        print("  ancestor_rejected (Bloom):  ", prof.match_stats.ancestor_rejected);
+        print("  ancestor_walk_steps:        ", prof.match_stats.ancestor_walk_steps);
+    }
 
     if dump_path.len > 0 {
         var out: u8[>..] = [];

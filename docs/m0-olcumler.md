@@ -228,3 +228,77 @@ Viewport `1280×800`, `prefers-color-scheme: light`, JS'siz aynı HTML + yerel C
 | `html.spec.whatwg.org` (örneklem) | 5.020 / 341.332 | **%99,49** (159.819/160.640) | %99,04 | %99,28 | %99,98 | %98,73 | %99,26 | %99,9–100 | %100 | %98,9–100 | %76,2 |
 
 \* `width`/`height` farkı (`auto` vs `1280px`/`657px`), Chrome'un `getComputedStyle` içinde layout sonrası **used value** döndürmesinden kaynaklanır (M1c layout sonrası karşılaştırılacak). Kalan <%0,5 farklar ağırlıklı olarak form kontrolü UA stilleri (`<input>`/`<button>` varsayılan `font-size: 13.33px`, `padding: 1px`, `border-color`), SVG `<text>` elemanları ve `@supports`/`calc()` kurallarıdır.
+
+
+---
+
+## 10. E5 · Chrome CDP Tracing Stil Hızı, Renderer Belleği ve Profil Karşılaştırması
+
+Koşullar: Apple M3 Pro (macOS), `1280×800`, `prefers-color-scheme: light`, aynı yerel HTML + yerel CSS, **JavaScript tamamen kapalı** (Chrome'da `Emulation.setScriptExecutionDisabled(true)`, `<script>` etiketleri temizlenmiş). Chrome ölçümleri 3 koşunun medyanıdır ([run_e5_chrome.py](file:///Users/hootie/src/quill/bench/e5-chrome-style/run_e5_chrome.py)).
+
+### 10.1 Stil Hızı (Chrome CDP Tracing vs Quill)
+
+| Sayfa | Chrome `ParseHTML` | Quill DOM kurulum | Chrome `ParseAuthorStyleSheet` | Chrome `UpdateLayoutTree` (stil) | Chrome stil toplamı | Quill stil toplamı | Oran (Quill / Chrome) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Wikipedia (`en/HTML`, 7.878 eleman, 220 KiB CSS) | 9,64 ms | **2,69 ms** | 1,09 ms | 33,76 ms | **34,85 ms** | **79,6 ms** (prof.) / **99,2 ms** (soğuk) | ~2,3× yavaş |
+| `html.spec.whatwg.org` (341.340 eleman, 48,9 KiB CSS) | 204,39 ms | **76,50 ms** | 0,43 ms | 438,11 ms | **438,53 ms** | **826,5 ms** (soğuk) / **696,9 ms** (sıcak) | ~1,6–1,9× yavaş |
+
+> **Ölçüm kapsamı:**
+> - **Chrome:** `Tracing.start(blink, blink.style, devtools.timeline)` altında ilk yükleme boyunca tüm `UpdateLayoutTree` (içinde `Document::updateStyle` = `436,5 ms` @ WHATWG) + `ParseAuthorStyleSheet` olaylarının toplam süresi. Bu süre **layout'u (`87,7 ms` / `1.077,1 ms`) ve paint'i içermez**, ancak Chrome'un artımlı yükleme sırasında yaptığı birden fazla `UpdateLayoutTree` geçişini (`n=9` Wikipedia, `n=27` WHATWG) ve tam CSS özellik setinin çözümlemesini içerir.
+> - **Quill:** `compute_styles()` süresi; UA + yazar + `<style>` ayrıştırma, selector derleme/kovalama, `DomIndex` kurulumu, tüm elemanlarda selector eşleştirme, cascade/`var()`, M1b özellik çözümlemesi ve `StyleTable` hash tekilleştirmesini kapsar (layout/paint yok).
+
+### 10.2 Bellek Karşılaştırması (Üst Sınır Göstergesi)
+
+> **Uyarı (adil olmayan kıyas — üst sınır göstergesi):** Chrome renderer süreci DOM + stilin yanında **layout ağacı, paint/display list, V8 izolat iskeleti ve Blink alt sistemlerini** de tutar. Tablo yalnızca Quill'in mevcut DOM + stil belleğinin Chrome renderer tavanına göre yerini gösterir.
+
+| Sayfa | Quill DOM + source + StyleTable | Quill süreç `peak footprint` / `max RSS` | Chrome Renderer (JS=OFF, *üst sınır*) `phys_footprint` / `RSS` |
+|---|---:|---:|---:|
+| Wikipedia (`en/HTML`) | **1,92 MiB** (`1,11` + `0,76` + `0,05` MiB) | **7,64 MiB** / 7,59 MiB | 100,00 MiB / 203,56 MiB |
+| `html.spec.whatwg.org` | **46,62 MiB** (`31,27` + `15,29` + `0,06` MiB) | **63,27 MiB** / 63,23 MiB | 1.153,00 MiB / 1.529,23 MiB |
+
+### 10.3 Quill Stil Profili ve Ancestor Bloom Filter Tahmini
+
+`./build/dump_styles ... --profile` faz dökümü:
+
+| Faz | Wikipedia (79,6 ms) | Pay | `html.spec.whatwg.org` (867,9 ms) | Pay |
+|---|---:|---:|---:|---:|
+| CSS ayrıştırma + kural derleme | 4,70 ms | %5,9 | 3,09 ms | %0,4 |
+| `DomIndex` kurulumu | 0,09 ms | %0,1 | 4,85 ms | %0,6 |
+| **Selector eşleştirme** | **71,33 ms** | **%89,6** | **722,30 ms** | **%83,2** |
+| Cascade + `var()` + özellik çözümleme | 1,58 ms | %2,0 | 52,58 ms | %6,1 |
+| `intern_style` (hash tekilleştirme) | 1,12 ms | %1,4 | 48,35 ms | %5,6 |
+
+Selector eşleştirme alt sayaçları:
+
+| Sayaç | Wikipedia (1.841 kural, 20 univ.) | `html.spec.whatwg.org` (638 kural, 49 univ.) |
+|---|---:|---:|
+| Test edilen aday (`candidates_tested`) | 411.583 | 23.685.205 |
+| Eşleşen kural (`candidates_matched`) | 20.950 (%5,1) | 799.169 (%3,4) |
+| En sağ bileşiği geçip ata kombinatörüne giren | 150.990 | 7.409.853 |
+| **Ata yürüyüşünde reddedilen (Bloom hedefi)** | **145.448 (%96,3)** | **7.164.839 (%96,7)** |
+| Toplam ata adımı (`ancestor_walk_steps`) | **1.976.674** | **23.121.888** |
+
+- **Darboğaz:** Sürenin **%83–90'ı** tamamen selector eşleştirmede; bunun da ana yükü en sağ bileşiği geçip yukarı doğru ata kombinatörü (` `, `>`) yürüyen ama **%96,3–96,7** oranında reddedilen kurallar (`23,1 milyon` ata adımı @ WHATWG). Ayrıca WHATWG'de `49` universal kural (`:link`, `:visited`, `[attr]`) `16,7M` aday üretiyor.
+- **Ancestor Bloom filter tahmini (henüz kodlanmadı):** Derinlik-öncelikli gezintide her ata eleman için etiket/sınıf/id hash'lerini 256-bit (veya saymalı) Bloom filtresine ekleyip kural başına 4 hash'lik ata imzasıyla O(1) ön eleme yapmak, reddedilen ata yürüyüşlerinin ~%95'ini eler.
+  - **Tahmini kazanç:** Wikipedia `~80 ms → ~18–25 ms` (Chrome `34,9 ms`'nin altına iner); `html.spec.whatwg.org` (universal `:link`→`a`/`area` kovalamasıyla birlikte) `~700–830 ms → ~200–260 ms` (Chrome `438,5 ms`'nin ~2× altına iner).
+
+### 10.4 Genişletilmiş `html.spec.whatwg.org` Eşleşme Analizi (İlk 10 Sebep)
+
+`bench/e5-chrome-style/analyze_whatwg_diff.py` ile `step=5` (**68.259 hizalanan eleman — tüm dokümanın %20'si**, **2.184.288** özellik kontrolü):
+- **Genel 32-özellik eşleşmesi:** **`2.172.585 / 2.184.288` (`%99,46`)**, toplam uyumsuzluk: `11.703`.
+- **Karşılaştırma dışı bırakılanlar:** `width`/`height` (layout sonrası used value), `::before`/`::after` ve `:hover` (bkz. `docs/borc.md`).
+
+| Sıra | Uyumsuzluk | Pay | Kök sebep | Örnek |
+|---:|---:|---:|---|---|
+| 1 | 7.648 | %65,4 | `<hr>` UA varsayılanları (`color: gray`, `border-style: inset`) ve yazar override etkileşimi | `<hr> color: Q='rgb(0,0,0)' vs C='rgb(128,128,128)'` |
+| 2 | 1.095 | %9,4 | `font-weight` (`<strong>` / `bolder` / sayısal ağırlık kalıtımı) | `<strong> font-weight: Q='700' vs C='400'` |
+| 3 | 804 | %6,9 | Form kontrolü UA stilleri (`<button>`: `display`/flex, `padding`, `border`) | `<button> display: Q='inline-block' vs C='block'` |
+| 4 | 444 | %3,8 | `font-size` (`<button>` içindeki elemanlara `13,3333px` UA kalıtımı / `smaller`) | `<b> font-size: Q='16px' vs C='13.3333px'` |
+| 5 | 426 | %3,6 | `text-align` (`<button>` içindeki elemanlara `center` UA kalıtımı) | `<b> text-align: Q='start' vs C='center'` |
+| 6 | 266 | %2,3 | `display` (flex/grid çocuklarının blockification'ı + SVG elemanları) | `<a> display: Q='inline' vs C='block'` |
+| 7 | 250 | %2,1 | `line-height` (`em`/sayı kalıtımı ve `font-size` farkının yayılması) | `<span> line-height: Q='20.8px' vs C='17.3333px'` |
+| 8 | 235 | %2,0 | `<a>` `font-weight: 800` (spec.css içindeki bağlam/özgüllük) | `<a> font-weight: Q='700' vs C='800'` |
+| 9 | 194 | %1,7 | `font-family` (`<button>` içindeki `<b>`'nin Blink `Arial` UA fontunu alması) | `<b> font-family: Q='sans-serif' vs C='Arial'` |
+| 10 | 160 | %1,4 | `border-*-width/style` (tablo `<td>` kenarlık kısaltması/sıralaması) | `<td> border-right-width: Q='3px' vs C='1px'` |
+
+İlk 10 sebep tüm uyumsuzlukların **`%98,5`'ini** (`11.522 / 11.703`) açıklar; tek başına `<hr>` UA kuralı uyumsuzlukların **%65,4**'üdür.
