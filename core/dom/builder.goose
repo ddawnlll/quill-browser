@@ -30,63 +30,82 @@ fn is_non_text_element(tag: const u8[:]) -> bool {
     tag == "script" || tag == "style" || tag == "noscript" || tag == "template"
 }
 
+fn append_child_fast(doc: dom::Document&, parent_h: dom::Handle, child_h: dom::Handle, last_child: u32&) {
+    let p = dom::resolve(doc, parent_h);
+    let c = dom::resolve(doc, child_h);
+    if p == dom::NONE || c == dom::NONE { return; }
+    doc.nodes[c].parent = p;
+    doc.nodes[c].next_sibling = dom::NONE;
+    if last_child == dom::NONE {
+        doc.nodes[p].first_child = c;
+    } else {
+        doc.nodes[last_child].next_sibling = c;
+    }
+    last_child = c;
+}
+
 fn build_document(input: const u8[:], doc: dom::Document&) {
     dom::init(doc);
 
-    var tokens: html::Token[>..] = [];
-    var attrs: html::Attr[>..] = [];
-    var text: u8[>..] = [];
-    html::tokenize(input, html::State.Data, "", false, tokens, attrs, text);
-
     var stack: dom::Handle[>..<] = [];
     var stack_tags: u16[>..<] = [];
+    var stack_last: u32[>..<] = [];
     stack.push(doc.root_handle);
     stack_tags.push(0);
+    stack_last.push(dom::NONE);
 
-    for ti in tokens.len {
-        let tok = tokens[ti];
-        let parent_h = stack[stack.len - 1];
+    html::tokenize_stream(input, html::State.Data, "", false) { tok, attrs, scratch =>
+        let top = stack.len - 1;
+        let parent_h = stack[top];
 
         match tok.kind {
             Doctype => {
-                let dname = if html::is_null(tok.name) { "" } else { html::span_slice(text, tok.name) };
+                let dname = if html::ref_is_null(tok.name) { "" } else { html::ref_slice(input, scratch, tok.name) };
                 let h = dom::create_doctype(doc, dname);
-                dom::append_child(doc, parent_h, h);
+                append_child_fast(doc, parent_h, h, stack_last[top]);
             },
             Comment => {
-                let data = html::span_slice(text, tok.name);
+                let data = html::ref_slice(input, scratch, tok.name);
                 let h = dom::create_comment(doc, data);
-                dom::append_child(doc, parent_h, h);
+                append_child_fast(doc, parent_h, h, stack_last[top]);
             },
             Character => {
-                let data = html::span_slice(text, tok.name);
+                let data = html::ref_slice(input, scratch, tok.name);
                 if data.len > 0 {
-                    let h = dom::create_text(doc, data);
-                    dom::append_child(doc, parent_h, h);
+                    // Coalesce adjacent character chunks directly into the previous KIND_TEXT node
+                    let prev = stack_last[top];
+                    if prev != dom::NONE && doc.nodes[prev].kind == dom::KIND_TEXT &&
+                       (doc.nodes[prev].data as i64) + doc.nodes[prev].aux == doc.text_buf.len {
+                        doc.text_buf.append(data);
+                        doc.nodes[prev].aux += data.len as! u32;
+                    } else {
+                        let h = dom::create_text(doc, data);
+                        append_child_fast(doc, parent_h, h, stack_last[top]);
+                    }
                 }
             },
             StartTag => {
-                let tname = html::span_slice(text, tok.name);
+                let tname = html::ref_slice(input, scratch, tok.name);
                 let h = dom::create_element(doc, tname);
-                if tok.attr_len > 0 {
+                if attrs.len > 0 {
                     let astart = doc.attrs.len as! u32;
-                    let src_start: i64 = tok.attr_start;
-                    for ai in src_start..src_start + tok.attr_len {
-                        let aname = html::span_slice(text, attrs[ai].name);
-                        let aval = html::span_slice(text, attrs[ai].value);
+                    for ai in attrs.len {
+                        let aname = html::ref_slice(input, scratch, attrs[ai].name);
+                        let aval = html::ref_slice(input, scratch, attrs[ai].value);
                         dom::push_attr(doc, aname, aval);
                     }
-                    dom::set_element_attrs(doc, h, astart, tok.attr_len);
+                    dom::set_element_attrs(doc, h, astart, attrs.len as! u32);
                 }
-                dom::append_child(doc, parent_h, h);
+                append_child_fast(doc, parent_h, h, stack_last[top]);
                 if !tok.flag && !is_void_element(tname) {
                     let idx = dom::resolve(doc, h);
                     stack.push(h);
                     stack_tags.push(doc.nodes[idx].tag);
+                    stack_last.push(dom::NONE);
                 }
             },
             EndTag => {
-                let tname = html::span_slice(text, tok.name);
+                let tname = html::ref_slice(input, scratch, tok.name);
                 let tid = dom::intern(doc, tname) as! u16;
                 var found: i64 = -1;
                 var i = stack.len - 1;
@@ -101,12 +120,13 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                     while stack.len > found {
                         stack.pop();
                         stack_tags.pop();
+                        stack_last.pop();
                     }
                 }
             },
             _ => {},
         }
-    }
+    };
 }
 
 // --- Tree & Text printing (for M0 CLI) --------------------------------------

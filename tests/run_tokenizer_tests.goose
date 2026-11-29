@@ -1,9 +1,120 @@
-// html5lib-tests tokenizer suite runner for Quill's HTML tokenizer.
+// html5lib-tests tokenizer suite runner (token correctness; errors array not checked).
+// Consumes Quill's streaming zero-copy tokenizer and coalesces adjacent Character chunks.
 
 import std;
 import os;
 import json;
 import html from "../core/html";
+
+let SPAN_NULL: u32 = 0xFFFFFFFF;
+
+struct Span { start: u32, len: u32 }
+fn span_null() -> Span { Span { start: 0, len: SPAN_NULL } }
+fn is_null(s: Span) -> bool { s.len == SPAN_NULL }
+
+fn span_slice(text: const u8[:], s: Span) -> const u8[:] {
+    let a: i64 = s.start;
+    return text[a..a + s.len];
+}
+
+struct RecAttr { name: Span, value: Span }
+
+struct RecToken {
+    kind: html::TokenKind,
+    name: Span,
+    public_id: Span,
+    system_id: Span,
+    attr_start: u32,
+    attr_len: u32,
+    flag: bool,
+}
+
+fn push_ref(text: u8[>..]&, input: const u8[:], scratch: const u8[:], r: html::TextRef) -> Span {
+    if html::ref_is_null(r) { return span_null(); }
+    let s = html::ref_slice(input, scratch, r);
+    let start = text.len as! u32;
+    text.append(s);
+    return Span { start: start, len: s.len as! u32 };
+}
+
+fn collect_tokens(
+    input: const u8[:],
+    st: html::State,
+    last_start: const u8[:],
+    tokens: RecToken[>..]&,
+    attrs: RecAttr[>..]&,
+    text: u8[>..]&
+) {
+    html::tokenize_stream(input, st, last_start, false) { tok, cur_attrs, scratch =>
+        match tok.kind {
+            Character => {
+                let s = html::ref_slice(input, scratch, tok.name);
+                if s.len > 0 {
+                    var coalesced = false;
+                    if tokens.len > 0 {
+                        let last .= tokens[tokens.len - 1];
+                        match last.kind {
+                            Character => {
+                                if (last.name.start as i64) + last.name.len == text.len {
+                                    text.append(s);
+                                    last.name.len += s.len as! u32;
+                                    coalesced = true;
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    if !coalesced {
+                        let start = text.len as! u32;
+                        text.append(s);
+                        tokens.push(RecToken {
+                            kind: html::TokenKind.Character,
+                            name: Span { start: start, len: s.len as! u32 },
+                            public_id: span_null(),
+                            system_id: span_null(),
+                            attr_start: 0,
+                            attr_len: 0,
+                            flag: false,
+                        });
+                    }
+                }
+            },
+            StartTag => {
+                let ns = push_ref(text, input, scratch, tok.name);
+                let astart = attrs.len as! u32;
+                for ai in cur_attrs.len {
+                    let an = push_ref(text, input, scratch, cur_attrs[ai].name);
+                    let av = push_ref(text, input, scratch, cur_attrs[ai].value);
+                    attrs.push(RecAttr { name: an, value: av });
+                }
+                tokens.push(RecToken {
+                    kind: html::TokenKind.StartTag,
+                    name: ns,
+                    public_id: span_null(),
+                    system_id: span_null(),
+                    attr_start: astart,
+                    attr_len: cur_attrs.len as! u32,
+                    flag: tok.flag,
+                });
+            },
+            Eof => {},
+            _ => {
+                let ns = push_ref(text, input, scratch, tok.name);
+                let ps = push_ref(text, input, scratch, tok.public_id);
+                let ss = push_ref(text, input, scratch, tok.system_id);
+                tokens.push(RecToken {
+                    kind: tok.kind,
+                    name: ns,
+                    public_id: ps,
+                    system_id: ss,
+                    attr_start: 0,
+                    attr_len: 0,
+                    flag: tok.flag,
+                });
+            },
+        }
+    };
+}
 
 fn parse_initial_state(name: const u8[:]) -> html::State, bool {
     if name == "Data state" { return html::State.Data, true; }
@@ -15,7 +126,6 @@ fn parse_initial_state(name: const u8[:]) -> html::State, bool {
     return html::State.Data, false;
 }
 
-// Unescapes \uHHHH sequences into UTF-8/WTF-8 code points (for doubleEscaped tests).
 fn unescape_double(s: const u8[:], out: u8[>..]&) {
     var i: i64 = 0;
     while i < s.len {
@@ -53,20 +163,20 @@ fn is_json_null(n: json::Node?) -> bool {
     }
 }
 
-fn opt_span_eq(text: const u8[:], sp: html::Span, jnode: json::Node?, double_escaped: bool, tmp: u8[>..]&) -> bool {
+fn opt_span_eq(text: const u8[:], sp: Span, jnode: json::Node?, double_escaped: bool, tmp: u8[>..]&) -> bool {
     if is_json_null(jnode) {
-        return html::is_null(sp);
+        return is_null(sp);
     }
-    if html::is_null(sp) { return false; }
+    if is_null(sp) { return false; }
     let s, ok = json::as_string(jnode);
     guard ok else { return false; }
     maybe_unescape(s, double_escaped, tmp);
-    return html::span_slice(text, sp) == tmp;
+    return span_slice(text, sp) == tmp;
 }
 
 fn token_matches(
-    tok: html::Token,
-    attrs: html::Attr[:],
+    tok: RecToken,
+    attrs: RecAttr[:],
     text: const u8[:],
     exp: json::Node&,
     double_escaped: bool,
@@ -87,7 +197,7 @@ fn token_matches(
         let s, ok1 = json::as_string(e1);
         guard ok1 else { return false; }
         maybe_unescape(s, double_escaped, tmp1);
-        return html::span_slice(text, tok.name) == tmp1;
+        return span_slice(text, tok.name) == tmp1;
     }
 
     if kind_str == "Comment" {
@@ -99,7 +209,7 @@ fn token_matches(
         let s, ok1 = json::as_string(e1);
         guard ok1 else { return false; }
         maybe_unescape(s, double_escaped, tmp1);
-        return html::span_slice(text, tok.name) == tmp1;
+        return span_slice(text, tok.name) == tmp1;
     }
 
     if kind_str == "ProcessingInstruction" {
@@ -112,14 +222,14 @@ fn token_matches(
         let s1, ok1 = json::as_string(e1);
         guard ok1 else { return false; }
         maybe_unescape(s1, double_escaped, tmp1);
-        if html::span_slice(text, tok.name) != tmp1 { return false; }
+        if span_slice(text, tok.name) != tmp1 { return false; }
 
         let e2 = e1.next;
         guard e2 else { return false; }
         let s2, ok2 = json::as_string(e2);
         guard ok2 else { return false; }
         maybe_unescape(s2, double_escaped, tmp2);
-        return html::span_slice(text, tok.public_id) == tmp2;
+        return span_slice(text, tok.public_id) == tmp2;
     }
 
     if kind_str == "EndTag" {
@@ -131,7 +241,7 @@ fn token_matches(
         let s, ok1 = json::as_string(e1);
         guard ok1 else { return false; }
         maybe_unescape(s, double_escaped, tmp1);
-        return html::span_slice(text, tok.name) == tmp1;
+        return span_slice(text, tok.name) == tmp1;
     }
 
     if kind_str == "StartTag" {
@@ -144,11 +254,10 @@ fn token_matches(
         let s, ok1 = json::as_string(e1);
         guard ok1 else { return false; }
         maybe_unescape(s, double_escaped, tmp1);
-        if html::span_slice(text, tok.name) != tmp1 { return false; }
+        if span_slice(text, tok.name) != tmp1 { return false; }
 
         let e2 = e1.next;
         guard e2 else { return false; }
-        // Count expected attributes and verify each exists with matching value
         var exp_attr_count: i64 = 0;
         var ac = e2.first;
         while ac {
@@ -161,8 +270,8 @@ fn token_matches(
             let astart: i64 = tok.attr_start;
             let aend = astart + tok.attr_len;
             for ai in astart..aend {
-                if html::span_slice(text, attrs[ai].name) == tmp1 &&
-                   html::span_slice(text, attrs[ai].value) == tmp2 {
+                if span_slice(text, attrs[ai].name) == tmp1 &&
+                   span_slice(text, attrs[ai].value) == tmp2 {
                     found = true;
                     break;
                 }
@@ -202,7 +311,6 @@ fn token_matches(
 
         let correctness, okc = json::as_bool(e4);
         guard okc else { return false; }
-        // correctness == true means force_quirks == false
         return tok.flag == !correctness;
     }
 
@@ -210,34 +318,25 @@ fn token_matches(
 }
 
 fn check_tokens(
-    tokens: html::Token[:],
-    attrs: html::Attr[:],
+    tokens: RecToken[:],
+    attrs: RecAttr[:],
     text: const u8[:],
     exp_arr: json::Node&,
     double_escaped: bool,
     tmp1: u8[>..]&,
     tmp2: u8[>..]&
 ) -> bool {
-    // Strip trailing EOF token from actual tokens
-    var actual_len = tokens.len;
-    if actual_len > 0 {
-        match tokens[actual_len - 1].kind {
-            Eof => { actual_len--; },
-            _ => {},
-        }
-    }
-
     var idx: i64 = 0;
     var cur = exp_arr.first;
     while cur {
-        if idx >= actual_len { return false; }
+        if idx >= tokens.len { return false; }
         if !token_matches(tokens[idx], attrs, text, cur, double_escaped, tmp1, tmp2) {
             return false;
         }
         idx++;
         cur .= cur.next;
     }
-    return idx == actual_len;
+    return idx == tokens.len;
 }
 
 fn run_file(path: const u8[:], name: const u8[:], verbose: bool) -> i64, i64 {
@@ -256,10 +355,7 @@ fn run_file(path: const u8[:], name: const u8[:], verbose: bool) -> i64, i64 {
     }
 
     let tests_node = json::member(root, "tests");
-    guard tests_node else {
-        // xmlViolation.test uses "xmlViolationTests" (XML Infoset coercion, not standard HTML5)
-        return 0, 0;
-    }
+    guard tests_node else { return 0, 0; }
 
     var passed: i64 = 0;
     var total: i64 = 0;
@@ -268,8 +364,8 @@ fn run_file(path: const u8[:], name: const u8[:], verbose: bool) -> i64, i64 {
     var input_buf: u8[>..] = [];
     var tmp1: u8[>..] = [];
     var tmp2: u8[>..] = [];
-    var tokens: html::Token[>..] = [];
-    var attrs: html::Attr[>..] = [];
+    var tokens: RecToken[>..] = [];
+    var attrs: RecAttr[>..] = [];
     var text: u8[>..] = [];
 
     var tnode = tests_node.first;
@@ -302,7 +398,7 @@ fn run_file(path: const u8[:], name: const u8[:], verbose: bool) -> i64, i64 {
                         tokens.clear();
                         attrs.clear();
                         text.clear();
-                        html::tokenize(input_buf, st, last_start, false, tokens, attrs, text);
+                        collect_tokens(input_buf, st, last_start, tokens, attrs, text);
                         if check_tokens(tokens, attrs, text, out_node, double_escaped, tmp1, tmp2) {
                             passed++;
                         } else if verbose && shown_fails < 5 {
@@ -318,7 +414,7 @@ fn run_file(path: const u8[:], name: const u8[:], verbose: bool) -> i64, i64 {
             tokens.clear();
             attrs.clear();
             text.clear();
-            html::tokenize(input_buf, html::State.Data, last_start, false, tokens, attrs, text);
+            collect_tokens(input_buf, html::State.Data, last_start, tokens, attrs, text);
             if check_tokens(tokens, attrs, text, out_node, double_escaped, tmp1, tmp2) {
                 passed++;
             } else if verbose && shown_fails < 5 {

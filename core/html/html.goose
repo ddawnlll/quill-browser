@@ -1,32 +1,48 @@
-// WHATWG HTML5 Tokenizer (13.2.5)
-// Contiguous output: all strings live in `text`, attributes in `attrs`, tokens in `tokens`.
+// WHATWG HTML5 Streaming Zero-Copy Tokenizer (13.2.5)
+// Emits each token immediately via HOF callback `F(tok, attrs, scratch)` without accumulating
+// a token array (İ1). Plain text, tag names, attribute names, and attribute values without
+// entities or normalization point directly into `input` via (start, len) without copying.
 
 namespace html;
 
 import std;
 import .entities;
 
-let SPAN_NULL: u32 = 0xFFFFFFFF;
 let EOF: i32 = -1;
 let REPLACEMENT_CHAR: i32 = 0xFFFD;
 
-struct Span {
+let SRC_INPUT: u8 = 0;
+let SRC_SCRATCH: u8 = 1;
+let SRC_NULL: u8 = 2;
+
+struct TextRef {
     start: u32,
     len: u32,
+    src: u8,
 }
 
-fn span_null() -> Span { Span { start: 0, len: SPAN_NULL } }
-fn is_null(s: Span) -> bool { s.len == SPAN_NULL }
+fn ref_null() -> TextRef { TextRef { start: 0, len: 0, src: SRC_NULL } }
+fn ref_is_null(r: TextRef) -> bool { r.src == SRC_NULL }
 
-fn span_slice(text: const u8[:], s: Span) -> const u8[:] {
-    let a: i64 = s.start;
-    let b: i64 = a + s.len;
-    return text[a..b];
+fn ref_input(start: i64, len: i64) -> TextRef {
+    TextRef { start: start as! u32, len: len as! u32, src: SRC_INPUT }
 }
 
-struct Attr {
-    name: Span,
-    value: Span,
+fn ref_scratch(start: i64, len: i64) -> TextRef {
+    TextRef { start: start as! u32, len: len as! u32, src: SRC_SCRATCH }
+}
+
+fn ref_slice(input: const u8[:], scratch: const u8[:], r: TextRef) -> const u8[:] {
+    let a: i64 = r.start;
+    let b = a + r.len;
+    if r.src == SRC_INPUT { return input[a..b]; }
+    if r.src == SRC_SCRATCH { return scratch[a..b]; }
+    return "";
+}
+
+struct StreamAttr {
+    name: TextRef,
+    value: TextRef,
 }
 
 enum TokenKind {
@@ -39,13 +55,11 @@ enum TokenKind {
     Eof,
 }
 
-struct Token {
+struct StreamToken {
     kind: TokenKind,
-    name: Span,
-    public_id: Span,
-    system_id: Span,
-    attr_start: u32,
-    attr_len: u32,
+    name: TextRef,
+    public_id: TextRef,
+    system_id: TextRef,
     flag: bool, // StartTag: self_closing; Doctype: force_quirks
 }
 
@@ -149,7 +163,6 @@ fn push_cp(out: u8[>..]&, cp: i32) {
 }
 
 // Decodes one UTF-8/WTF-8 code point at `pos`, normalizing \r\n and \r to \n.
-// Returns (code_point, next_pos).
 fn decode_cp(input: const u8[:], pos: i64) -> i32, i64 {
     if pos >= input.len { return EOF, pos; }
     let b0 = input[pos] as i32;
@@ -223,11 +236,6 @@ fn is_ascii_ws(c: i32) -> bool {
     c == 0x09 || c == 0x0A || c == 0x0C || c == 0x20
 }
 
-fn to_ascii_lower(c: i32) -> i32 {
-    if c >= 'A' && c <= 'Z' { return c + 32; }
-    return c;
-}
-
 fn match_ascii_exact(input: const u8[:], pos: i64, pat: const u8[:]) -> bool {
     if pos + pat.len > input.len { return false; }
     for i in pat.len {
@@ -246,22 +254,13 @@ fn match_ascii_ci(input: const u8[:], pos: i64, pat_upper: const u8[:]) -> bool 
     return true;
 }
 
-fn push_span(text: u8[>..]&, data: const u8[:]) -> Span {
-    let start = text.len as! u32;
-    text.append(data);
-    return Span { start: start, len: data.len as! u32 };
-}
+// --- Streaming Zero-Copy Tokenizer ------------------------------------------
 
-// --- Tokenizer --------------------------------------------------------------
-
-fn tokenize(
+fn tokenize_stream<F>(
     input: const u8[:],
     initial_state: State,
     initial_last_start_tag: const u8[:],
-    allow_cdata: bool,
-    tokens: Token[>..]&,
-    attrs: Attr[>..]&,
-    text: u8[>..]&
+    allow_cdata: bool
 ) {
     var state = initial_state;
     var pos: i64 = 0;
@@ -271,237 +270,295 @@ fn tokenize(
 
     var temp_buf: u8[>..] = [];
 
-    // Current tag state
+    // Single reusable scratch & attr buffer cleared after every emitted token.
+    var scratch: u8[>..] = [];
+    var cur_attrs: StreamAttr[>..] = [];
+
+    // Current tag state (supports zero-copy TextRef for tag name, attr name, attr value)
     var cur_tag_is_end = false;
     var cur_tag_self_closing = false;
-    var cur_tag_name: u8[>..] = [];
-    var cur_attr_start: u32 = 0;
+    var cur_tag_name_ref = ref_null();
+    var cur_tag_name_dirty = false;
+    var cur_tag_name_in_start: i64 = 0;
+    var cur_tag_name_sc_start: i64 = 0;
+
     var has_cur_attr = false;
-    var cur_attr_name: u8[>..] = [];
-    var cur_attr_val: u8[>..] = [];
+    var cur_aname_ref = ref_null();
+    var cur_aname_dirty = false;
+    var cur_aname_in_start: i64 = 0;
+    var cur_aname_sc_start: i64 = 0;
 
-    // Current comment / doctype state
-    var cur_data: u8[>..] = [];
+    var cur_aval_ref = ref_null();
+    var cur_aval_dirty = false;
+    var cur_aval_in_start: i64 = 0;
+    var cur_aval_sc_start: i64 = 0;
+    var cur_aval_started = false;
+
+    // Current comment / PI / doctype state (written into scratch)
+    var cur_data_start: i64 = 0;
+    var cur_pi_target_ref = ref_null();
+
     var cur_dt_name_set = false;
-    var cur_dt_name: u8[>..] = [];
+    var cur_dt_name_ref = ref_null();
     var cur_dt_pub_set = false;
-    var cur_dt_pub: u8[>..] = [];
+    var cur_dt_pub_ref = ref_null();
     var cur_dt_sys_set = false;
-    var cur_dt_sys: u8[>..] = [];
+    var cur_dt_sys_ref = ref_null();
     var cur_dt_quirks = false;
+    var cur_dt_field_start: i64 = 0;
 
-    fn emit_char(cp: i32) {
-        if tokens.len > 0 {
-            let last .= tokens[tokens.len - 1];
-            match last.kind {
-                Character => {
-                    if last.name.start + last.name.len == (text.len as! u32) {
-                        push_cp(text, cp);
-                        last.name.len = (text.len as! u32) - last.name.start;
-                        return;
-                    }
-                },
-                _ => {},
-            }
-        }
-        let start = text.len as! u32;
-        push_cp(text, cp);
-        tokens.push(Token {
+    fn emit_token(tok: StreamToken) {
+        F(tok, cur_attrs, scratch);
+        cur_attrs.clear();
+        scratch.clear();
+    }
+
+    fn emit_char_ref_slice(r: TextRef) {
+        if r.len == 0 { return; }
+        emit_token(StreamToken {
             kind: TokenKind.Character,
-            name: Span { start: start, len: (text.len as! u32) - start },
-            public_id: span_null(),
-            system_id: span_null(),
-            attr_start: 0,
-            attr_len: 0,
+            name: r,
+            public_id: ref_null(),
+            system_id: ref_null(),
             flag: false,
         });
+    }
+
+    fn emit_char(cp: i32) {
+        let start = scratch.len;
+        push_cp(scratch, cp);
+        emit_char_ref_slice(ref_scratch(start, scratch.len - start));
     }
 
     fn emit_chars(s: const u8[:]) {
         if s.len == 0 { return; }
-        if tokens.len > 0 {
-            let last .= tokens[tokens.len - 1];
-            match last.kind {
-                Character => {
-                    if last.name.start + last.name.len == (text.len as! u32) {
-                        text.append(s);
-                        last.name.len = (text.len as! u32) - last.name.start;
-                        return;
-                    }
-                },
-                _ => {},
-            }
-        }
-        let start = text.len as! u32;
-        text.append(s);
-        tokens.push(Token {
-            kind: TokenKind.Character,
-            name: Span { start: start, len: s.len as! u32 },
-            public_id: span_null(),
-            system_id: span_null(),
-            attr_start: 0,
-            attr_len: 0,
-            flag: false,
-        });
+        let start = scratch.len;
+        scratch.append(s);
+        emit_char_ref_slice(ref_scratch(start, s.len));
     }
 
     fn emit_eof() {
-        tokens.push(Token {
+        emit_token(StreamToken {
             kind: TokenKind.Eof,
-            name: span_null(),
-            public_id: span_null(),
-            system_id: span_null(),
-            attr_start: 0,
-            attr_len: 0,
+            name: ref_null(),
+            public_id: ref_null(),
+            system_id: ref_null(),
             flag: false,
         });
     }
 
-    fn start_tag(is_end: bool) {
+    fn start_tag(is_end: bool, name_pos: i64) {
+        cur_attrs.clear();
+        scratch.clear();
         cur_tag_is_end = is_end;
         cur_tag_self_closing = false;
-        cur_tag_name.clear();
-        cur_attr_start = attrs.len as! u32;
+        cur_tag_name_dirty = false;
+        cur_tag_name_in_start = name_pos;
+        cur_tag_name_sc_start = 0;
+        cur_tag_name_ref = ref_input(name_pos, 0);
         has_cur_attr = false;
-        cur_attr_name.clear();
-        cur_attr_val.clear();
+    }
+
+    fn dirty_tag_name(up_to: i64) {
+        if !cur_tag_name_dirty {
+            cur_tag_name_dirty = true;
+            cur_tag_name_sc_start = scratch.len;
+            scratch.append(input[cur_tag_name_in_start..up_to]);
+        }
+    }
+
+    fn finish_tag_name(end_pos: i64) {
+        if cur_tag_name_dirty {
+            cur_tag_name_ref = ref_scratch(cur_tag_name_sc_start, scratch.len - cur_tag_name_sc_start);
+        } else {
+            cur_tag_name_ref = ref_input(cur_tag_name_in_start, end_pos - cur_tag_name_in_start);
+        }
+    }
+
+    fn current_tag_name_slice() -> const u8[:] {
+        ref_slice(input, scratch, cur_tag_name_ref)
     }
 
     fn commit_attr() {
         if !has_cur_attr { return; }
         has_cur_attr = false;
-        if cur_tag_is_end {
-            cur_attr_name.clear();
-            cur_attr_val.clear();
-            return;
-        }
-        // Keep first occurrence of duplicate attribute names (WHATWG 13.2.5.33)
-        let start = cur_attr_start as i64;
-        for i in start..attrs.len {
-            if span_slice(text, attrs[i].name) == cur_attr_name {
-                cur_attr_name.clear();
-                cur_attr_val.clear();
+        if cur_tag_is_end { return; }
+        let name_s = ref_slice(input, scratch, cur_aname_ref);
+        for i in cur_attrs.len {
+            if ref_slice(input, scratch, cur_attrs[i].name) == name_s {
                 return;
             }
         }
-        let ns = push_span(text, cur_attr_name);
-        let vs = push_span(text, cur_attr_val);
-        attrs.push(Attr { name: ns, value: vs });
-        cur_attr_name.clear();
-        cur_attr_val.clear();
+        cur_attrs.push(StreamAttr { name: cur_aname_ref, value: cur_aval_ref });
     }
 
-    fn start_attr() {
+    fn start_attr(name_pos: i64) {
         commit_attr();
         has_cur_attr = true;
-        cur_attr_name.clear();
-        cur_attr_val.clear();
+        cur_aname_dirty = false;
+        cur_aname_in_start = name_pos;
+        cur_aname_sc_start = 0;
+        cur_aname_ref = ref_input(name_pos, 0);
+        cur_aval_ref = ref_input(0, 0);
+        cur_aval_dirty = false;
+        cur_aval_started = false;
+    }
+
+    fn dirty_attr_name(up_to: i64) {
+        if !cur_aname_dirty {
+            cur_aname_dirty = true;
+            cur_aname_sc_start = scratch.len;
+            scratch.append(input[cur_aname_in_start..up_to]);
+        }
+    }
+
+    fn finish_attr_name(end_pos: i64) {
+        if cur_aname_dirty {
+            cur_aname_ref = ref_scratch(cur_aname_sc_start, scratch.len - cur_aname_sc_start);
+        } else {
+            cur_aname_ref = ref_input(cur_aname_in_start, end_pos - cur_aname_in_start);
+        }
+    }
+
+    fn start_attr_val(val_pos: i64) {
+        cur_aval_dirty = false;
+        cur_aval_in_start = val_pos;
+        cur_aval_sc_start = 0;
+        cur_aval_started = true;
+        cur_aval_ref = ref_input(val_pos, 0);
+    }
+
+    fn dirty_attr_val(up_to: i64) {
+        if !cur_aval_dirty {
+            cur_aval_dirty = true;
+            cur_aval_sc_start = scratch.len;
+            if cur_aval_started {
+                scratch.append(input[cur_aval_in_start..up_to]);
+            }
+        }
+    }
+
+    fn finish_attr_val(end_pos: i64) {
+        if cur_aval_dirty {
+            cur_aval_ref = ref_scratch(cur_aval_sc_start, scratch.len - cur_aval_sc_start);
+        } else if cur_aval_started {
+            cur_aval_ref = ref_input(cur_aval_in_start, end_pos - cur_aval_in_start);
+        } else {
+            cur_aval_ref = ref_input(0, 0);
+        }
     }
 
     fn emit_current_tag() {
         commit_attr();
-        let name_span = push_span(text, cur_tag_name);
         if cur_tag_is_end {
-            tokens.push(Token {
+            emit_token(StreamToken {
                 kind: TokenKind.EndTag,
-                name: name_span,
-                public_id: span_null(),
-                system_id: span_null(),
-                attr_start: 0,
-                attr_len: 0,
+                name: cur_tag_name_ref,
+                public_id: ref_null(),
+                system_id: ref_null(),
                 flag: false,
             });
         } else {
             last_start_tag.clear();
-            last_start_tag.append(cur_tag_name);
-            let attr_len = (attrs.len as! u32) - cur_attr_start;
-            tokens.push(Token {
+            last_start_tag.append(current_tag_name_slice());
+            emit_token(StreamToken {
                 kind: TokenKind.StartTag,
-                name: name_span,
-                public_id: span_null(),
-                system_id: span_null(),
-                attr_start: cur_attr_start,
-                attr_len: attr_len,
+                name: cur_tag_name_ref,
+                public_id: ref_null(),
+                system_id: ref_null(),
                 flag: cur_tag_self_closing,
             });
         }
     }
 
     fn is_appropriate_end_tag() -> bool {
-        last_start_tag.len > 0 && cur_tag_name == last_start_tag
+        if last_start_tag.len == 0 { return false; }
+        let s = if cur_tag_name_dirty {
+            scratch[cur_tag_name_sc_start..]
+        } else {
+            input[cur_tag_name_in_start..pos]
+        };
+        return s == last_start_tag;
+    }
+
+    fn is_appropriate_end_tag_at(end_pos: i64) -> bool {
+        if last_start_tag.len == 0 { return false; }
+        let s = if cur_tag_name_dirty {
+            scratch[cur_tag_name_sc_start..]
+        } else {
+            input[cur_tag_name_in_start..end_pos]
+        };
+        return s == last_start_tag;
     }
 
     fn start_comment() {
-        cur_data.clear();
+        scratch.clear();
+        cur_data_start = 0;
     }
 
     fn emit_current_comment() {
-        let s = push_span(text, cur_data);
-        tokens.push(Token {
+        emit_token(StreamToken {
             kind: TokenKind.Comment,
-            name: s,
-            public_id: span_null(),
-            system_id: span_null(),
-            attr_start: 0,
-            attr_len: 0,
+            name: ref_scratch(cur_data_start, scratch.len - cur_data_start),
+            public_id: ref_null(),
+            system_id: ref_null(),
             flag: false,
         });
     }
 
     fn start_pi() {
-        cur_tag_name.clear();
-        cur_data.clear();
+        scratch.clear();
+        cur_data_start = 0;
+        cur_pi_target_ref = ref_null();
+    }
+
+    fn finish_pi_target() {
+        cur_pi_target_ref = ref_scratch(0, scratch.len);
+        cur_data_start = scratch.len;
     }
 
     fn emit_current_pi() {
-        let ts = push_span(text, cur_tag_name);
-        let ds = push_span(text, cur_data);
-        tokens.push(Token {
+        let ds = ref_scratch(cur_data_start, scratch.len - cur_data_start);
+        emit_token(StreamToken {
             kind: TokenKind.ProcessingInstruction,
-            name: ts,
+            name: cur_pi_target_ref,
             public_id: ds,
-            system_id: span_null(),
-            attr_start: 0,
-            attr_len: 0,
+            system_id: ref_null(),
             flag: false,
         });
     }
 
     fn start_doctype(quirks: bool) {
+        scratch.clear();
         cur_dt_name_set = false;
-        cur_dt_name.clear();
+        cur_dt_name_ref = ref_null();
         cur_dt_pub_set = false;
-        cur_dt_pub.clear();
+        cur_dt_pub_ref = ref_null();
         cur_dt_sys_set = false;
-        cur_dt_sys.clear();
+        cur_dt_sys_ref = ref_null();
         cur_dt_quirks = quirks;
+        cur_dt_field_start = 0;
     }
 
     fn emit_current_doctype() {
-        let ns = if cur_dt_name_set { push_span(text, cur_dt_name) } else { span_null() };
-        let ps = if cur_dt_pub_set { push_span(text, cur_dt_pub) } else { span_null() };
-        let ss = if cur_dt_sys_set { push_span(text, cur_dt_sys) } else { span_null() };
-        tokens.push(Token {
+        emit_token(StreamToken {
             kind: TokenKind.Doctype,
-            name: ns,
-            public_id: ps,
-            system_id: ss,
-            attr_start: 0,
-            attr_len: 0,
+            name: if cur_dt_name_set { cur_dt_name_ref } else { ref_null() },
+            public_id: if cur_dt_pub_set { cur_dt_pub_ref } else { ref_null() },
+            system_id: if cur_dt_sys_set { cur_dt_sys_ref } else { ref_null() },
             flag: cur_dt_quirks,
         });
     }
 
     fn flush_ref_cp(in_attr: bool, cp: i32) {
-        if in_attr { push_cp(cur_attr_val, cp); } else { emit_char(cp); }
+        if in_attr { push_cp(scratch, cp); } else { emit_char(cp); }
     }
 
     fn flush_ref_bytes(in_attr: bool, s: const u8[:]) {
-        if in_attr { cur_attr_val.append(s); } else { emit_chars(s); }
+        if in_attr { scratch.append(s); } else { emit_chars(s); }
     }
 
     // WHATWG 13.2.5.72 - 13.2.5.80 Character reference states.
-    // Called immediately after '&' has been consumed.
     fn consume_char_ref(in_attr: bool) {
         if pos >= input.len {
             flush_ref_cp(in_attr, '&');
@@ -563,8 +620,15 @@ fn tokenize(
                     }
                 }
                 pos += mlen;
-                flush_ref_cp(in_attr, cp1);
-                if cp2 != 0 { flush_ref_cp(in_attr, cp2); }
+                if in_attr {
+                    push_cp(scratch, cp1);
+                    if cp2 != 0 { push_cp(scratch, cp2); }
+                } else {
+                    let s0 = scratch.len;
+                    push_cp(scratch, cp1);
+                    if cp2 != 0 { push_cp(scratch, cp2); }
+                    emit_char_ref_slice(ref_scratch(s0, scratch.len - s0));
+                }
                 return;
             }
         }
@@ -575,6 +639,17 @@ fn tokenize(
     loop {
         match state {
             Data => {
+                // Zero-copy fast scan for plain text runs
+                let run_start = pos;
+                while pos < input.len {
+                    let b = input[pos];
+                    if b == '<' || b == '&' || b == 0x0D || b == 0 { break; }
+                    pos++;
+                }
+                if pos > run_start {
+                    emit_char_ref_slice(ref_input(run_start, pos - run_start));
+                    continue;
+                }
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if c == '&' {
@@ -592,6 +667,16 @@ fn tokenize(
             },
 
             RCDATA => {
+                let run_start = pos;
+                while pos < input.len {
+                    let b = input[pos];
+                    if b == '<' || b == '&' || b == 0x0D || b == 0 { break; }
+                    pos++;
+                }
+                if pos > run_start {
+                    emit_char_ref_slice(ref_input(run_start, pos - run_start));
+                    continue;
+                }
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if c == '&' {
@@ -609,6 +694,16 @@ fn tokenize(
             },
 
             RAWTEXT => {
+                let run_start = pos;
+                while pos < input.len {
+                    let b = input[pos];
+                    if b == '<' || b == 0x0D || b == 0 { break; }
+                    pos++;
+                }
+                if pos > run_start {
+                    emit_char_ref_slice(ref_input(run_start, pos - run_start));
+                    continue;
+                }
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if c == '<' {
@@ -624,6 +719,16 @@ fn tokenize(
             },
 
             ScriptData => {
+                let run_start = pos;
+                while pos < input.len {
+                    let b = input[pos];
+                    if b == '<' || b == 0x0D || b == 0 { break; }
+                    pos++;
+                }
+                if pos > run_start {
+                    emit_char_ref_slice(ref_input(run_start, pos - run_start));
+                    continue;
+                }
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if c == '<' {
@@ -639,6 +744,16 @@ fn tokenize(
             },
 
             PLAINTEXT => {
+                let run_start = pos;
+                while pos < input.len {
+                    let b = input[pos];
+                    if b == 0x0D || b == 0 { break; }
+                    pos++;
+                }
+                if pos > run_start {
+                    emit_char_ref_slice(ref_input(run_start, pos - run_start));
+                    continue;
+                }
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if c == 0 {
@@ -660,7 +775,7 @@ fn tokenize(
                 } else if c == '/' {
                     state = State.EndTagOpen;
                 } else if is_ascii_alpha(c) {
-                    start_tag(false);
+                    start_tag(false, cur_start);
                     pos = cur_start;
                     state = State.TagName;
                 } else if c == '?' {
@@ -681,7 +796,7 @@ fn tokenize(
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if is_ascii_alpha(c) {
-                    start_tag(true);
+                    start_tag(true, cur_start);
                     pos = cur_start;
                     state = State.TagName;
                 } else if c == '>' {
@@ -699,24 +814,30 @@ fn tokenize(
             },
 
             TagName => {
+                let cur_start = pos;
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if is_ascii_ws(c) {
+                    finish_tag_name(cur_start);
                     state = State.BeforeAttributeName;
                 } else if c == '/' {
+                    finish_tag_name(cur_start);
                     state = State.SelfClosingStartTag;
                 } else if c == '>' {
+                    finish_tag_name(cur_start);
                     state = State.Data;
                     emit_current_tag();
                 } else if is_ascii_upper(c) {
-                    push_cp(cur_tag_name, c + 32);
+                    dirty_tag_name(cur_start);
+                    push_cp(scratch, c + 32);
                 } else if c == 0 {
-                    push_cp(cur_tag_name, REPLACEMENT_CHAR);
+                    dirty_tag_name(cur_start);
+                    push_cp(scratch, REPLACEMENT_CHAR);
                 } else if c == EOF {
                     emit_eof();
                     return;
-                } else {
-                    push_cp(cur_tag_name, c);
+                } else if cur_tag_name_dirty {
+                    push_cp(scratch, c);
                 }
             },
 
@@ -739,7 +860,7 @@ fn tokenize(
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if is_ascii_alpha(c) {
-                    start_tag(true);
+                    start_tag(true, cur_start);
                     pos = cur_start;
                     state = State.RCDATAEndTagName;
                 } else {
@@ -754,20 +875,25 @@ fn tokenize(
                 let cur_start = pos;
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
-                if is_ascii_ws(c) && is_appropriate_end_tag() {
+                if is_ascii_ws(c) && is_appropriate_end_tag_at(cur_start) {
+                    finish_tag_name(cur_start);
                     state = State.BeforeAttributeName;
-                } else if c == '/' && is_appropriate_end_tag() {
+                } else if c == '/' && is_appropriate_end_tag_at(cur_start) {
+                    finish_tag_name(cur_start);
                     state = State.SelfClosingStartTag;
-                } else if c == '>' && is_appropriate_end_tag() {
+                } else if c == '>' && is_appropriate_end_tag_at(cur_start) {
+                    finish_tag_name(cur_start);
                     state = State.Data;
                     emit_current_tag();
                 } else if is_ascii_upper(c) {
-                    push_cp(cur_tag_name, c + 32);
+                    dirty_tag_name(cur_start);
+                    push_cp(scratch, c + 32);
                     push_cp(temp_buf, c);
                 } else if c >= 'a' && c <= 'z' {
-                    push_cp(cur_tag_name, c);
+                    if cur_tag_name_dirty { push_cp(scratch, c); }
                     push_cp(temp_buf, c);
                 } else {
+                    scratch.clear();
                     emit_char('<');
                     emit_char('/');
                     emit_chars(temp_buf);
@@ -795,7 +921,7 @@ fn tokenize(
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if is_ascii_alpha(c) {
-                    start_tag(true);
+                    start_tag(true, cur_start);
                     pos = cur_start;
                     state = State.RAWTEXTEndTagName;
                 } else {
@@ -810,20 +936,25 @@ fn tokenize(
                 let cur_start = pos;
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
-                if is_ascii_ws(c) && is_appropriate_end_tag() {
+                if is_ascii_ws(c) && is_appropriate_end_tag_at(cur_start) {
+                    finish_tag_name(cur_start);
                     state = State.BeforeAttributeName;
-                } else if c == '/' && is_appropriate_end_tag() {
+                } else if c == '/' && is_appropriate_end_tag_at(cur_start) {
+                    finish_tag_name(cur_start);
                     state = State.SelfClosingStartTag;
-                } else if c == '>' && is_appropriate_end_tag() {
+                } else if c == '>' && is_appropriate_end_tag_at(cur_start) {
+                    finish_tag_name(cur_start);
                     state = State.Data;
                     emit_current_tag();
                 } else if is_ascii_upper(c) {
-                    push_cp(cur_tag_name, c + 32);
+                    dirty_tag_name(cur_start);
+                    push_cp(scratch, c + 32);
                     push_cp(temp_buf, c);
                 } else if c >= 'a' && c <= 'z' {
-                    push_cp(cur_tag_name, c);
+                    if cur_tag_name_dirty { push_cp(scratch, c); }
                     push_cp(temp_buf, c);
                 } else {
+                    scratch.clear();
                     emit_char('<');
                     emit_char('/');
                     emit_chars(temp_buf);
@@ -855,7 +986,7 @@ fn tokenize(
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if is_ascii_alpha(c) {
-                    start_tag(true);
+                    start_tag(true, cur_start);
                     pos = cur_start;
                     state = State.ScriptDataEndTagName;
                 } else {
@@ -870,20 +1001,25 @@ fn tokenize(
                 let cur_start = pos;
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
-                if is_ascii_ws(c) && is_appropriate_end_tag() {
+                if is_ascii_ws(c) && is_appropriate_end_tag_at(cur_start) {
+                    finish_tag_name(cur_start);
                     state = State.BeforeAttributeName;
-                } else if c == '/' && is_appropriate_end_tag() {
+                } else if c == '/' && is_appropriate_end_tag_at(cur_start) {
+                    finish_tag_name(cur_start);
                     state = State.SelfClosingStartTag;
-                } else if c == '>' && is_appropriate_end_tag() {
+                } else if c == '>' && is_appropriate_end_tag_at(cur_start) {
+                    finish_tag_name(cur_start);
                     state = State.Data;
                     emit_current_tag();
                 } else if is_ascii_upper(c) {
-                    push_cp(cur_tag_name, c + 32);
+                    dirty_tag_name(cur_start);
+                    push_cp(scratch, c + 32);
                     push_cp(temp_buf, c);
                 } else if c >= 'a' && c <= 'z' {
-                    push_cp(cur_tag_name, c);
+                    if cur_tag_name_dirty { push_cp(scratch, c); }
                     push_cp(temp_buf, c);
                 } else {
+                    scratch.clear();
                     emit_char('<');
                     emit_char('/');
                     emit_chars(temp_buf);
@@ -1002,7 +1138,7 @@ fn tokenize(
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if is_ascii_alpha(c) {
-                    start_tag(true);
+                    start_tag(true, cur_start);
                     pos = cur_start;
                     state = State.ScriptDataEscapedEndTagName;
                 } else {
@@ -1017,20 +1153,25 @@ fn tokenize(
                 let cur_start = pos;
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
-                if is_ascii_ws(c) && is_appropriate_end_tag() {
+                if is_ascii_ws(c) && is_appropriate_end_tag_at(cur_start) {
+                    finish_tag_name(cur_start);
                     state = State.BeforeAttributeName;
-                } else if c == '/' && is_appropriate_end_tag() {
+                } else if c == '/' && is_appropriate_end_tag_at(cur_start) {
+                    finish_tag_name(cur_start);
                     state = State.SelfClosingStartTag;
-                } else if c == '>' && is_appropriate_end_tag() {
+                } else if c == '>' && is_appropriate_end_tag_at(cur_start) {
+                    finish_tag_name(cur_start);
                     state = State.Data;
                     emit_current_tag();
                 } else if is_ascii_upper(c) {
-                    push_cp(cur_tag_name, c + 32);
+                    dirty_tag_name(cur_start);
+                    push_cp(scratch, c + 32);
                     push_cp(temp_buf, c);
                 } else if c >= 'a' && c <= 'z' {
-                    push_cp(cur_tag_name, c);
+                    if cur_tag_name_dirty { push_cp(scratch, c); }
                     push_cp(temp_buf, c);
                 } else {
+                    scratch.clear();
                     emit_char('<');
                     emit_char('/');
                     emit_chars(temp_buf);
@@ -1172,11 +1313,10 @@ fn tokenize(
                     pos = cur_start;
                     state = State.AfterAttributeName;
                 } else if c == '=' {
-                    start_attr();
-                    push_cp(cur_attr_name, '=');
+                    start_attr(cur_start);
                     state = State.AttributeName;
                 } else {
-                    start_attr();
+                    start_attr(cur_start);
                     pos = cur_start;
                     state = State.AttributeName;
                 }
@@ -1187,16 +1327,20 @@ fn tokenize(
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if is_ascii_ws(c) || c == '/' || c == '>' || c == EOF {
+                    finish_attr_name(cur_start);
                     pos = cur_start;
                     state = State.AfterAttributeName;
                 } else if c == '=' {
+                    finish_attr_name(cur_start);
                     state = State.BeforeAttributeValue;
                 } else if is_ascii_upper(c) {
-                    push_cp(cur_attr_name, c + 32);
+                    dirty_attr_name(cur_start);
+                    push_cp(scratch, c + 32);
                 } else if c == 0 {
-                    push_cp(cur_attr_name, REPLACEMENT_CHAR);
-                } else {
-                    push_cp(cur_attr_name, c);
+                    dirty_attr_name(cur_start);
+                    push_cp(scratch, REPLACEMENT_CHAR);
+                } else if cur_aname_dirty {
+                    push_cp(scratch, c);
                 }
             },
 
@@ -1217,7 +1361,7 @@ fn tokenize(
                     emit_eof();
                     return;
                 } else {
-                    start_attr();
+                    start_attr(cur_start);
                     pos = cur_start;
                     state = State.AttributeName;
                 }
@@ -1230,69 +1374,112 @@ fn tokenize(
                 if is_ascii_ws(c) {
                     // ignore
                 } else if c == '"' {
+                    start_attr_val(pos);
                     state = State.AttributeValueDoubleQuoted;
                 } else if c == '\'' {
+                    start_attr_val(pos);
                     state = State.AttributeValueSingleQuoted;
                 } else if c == '>' {
                     state = State.Data;
                     emit_current_tag();
                 } else {
+                    start_attr_val(cur_start);
                     pos = cur_start;
                     state = State.AttributeValueUnquoted;
                 }
             },
 
             AttributeValueDoubleQuoted => {
+                if !cur_aval_dirty {
+                    while pos < input.len {
+                        let b = input[pos];
+                        if b == '"' || b == '&' || b == 0x0D || b == 0 { break; }
+                        pos++;
+                    }
+                }
+                let cur_start = pos;
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if c == '"' {
+                    finish_attr_val(cur_start);
                     state = State.AfterAttributeValueQuoted;
                 } else if c == '&' {
+                    dirty_attr_val(cur_start);
                     consume_char_ref(true);
                 } else if c == 0 {
-                    push_cp(cur_attr_val, REPLACEMENT_CHAR);
+                    dirty_attr_val(cur_start);
+                    push_cp(scratch, REPLACEMENT_CHAR);
                 } else if c == EOF {
                     emit_eof();
                     return;
-                } else {
-                    push_cp(cur_attr_val, c);
+                } else if cur_aval_dirty {
+                    push_cp(scratch, c);
+                } else if input[cur_start] == 0x0D {
+                    dirty_attr_val(cur_start);
+                    push_cp(scratch, 0x0A);
                 }
             },
 
             AttributeValueSingleQuoted => {
+                if !cur_aval_dirty {
+                    while pos < input.len {
+                        let b = input[pos];
+                        if b == '\'' || b == '&' || b == 0x0D || b == 0 { break; }
+                        pos++;
+                    }
+                }
+                let cur_start = pos;
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if c == '\'' {
+                    finish_attr_val(cur_start);
                     state = State.AfterAttributeValueQuoted;
                 } else if c == '&' {
+                    dirty_attr_val(cur_start);
                     consume_char_ref(true);
                 } else if c == 0 {
-                    push_cp(cur_attr_val, REPLACEMENT_CHAR);
+                    dirty_attr_val(cur_start);
+                    push_cp(scratch, REPLACEMENT_CHAR);
                 } else if c == EOF {
                     emit_eof();
                     return;
-                } else {
-                    push_cp(cur_attr_val, c);
+                } else if cur_aval_dirty {
+                    push_cp(scratch, c);
+                } else if input[cur_start] == 0x0D {
+                    dirty_attr_val(cur_start);
+                    push_cp(scratch, 0x0A);
                 }
             },
 
             AttributeValueUnquoted => {
+                if !cur_aval_dirty {
+                    while pos < input.len {
+                        let b = input[pos];
+                        if b == '&' || b == '>' || b == 0x09 || b == 0x0A || b == 0x0C || b == 0x20 || b == 0x0D || b == 0 { break; }
+                        pos++;
+                    }
+                }
+                let cur_start = pos;
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if is_ascii_ws(c) {
+                    finish_attr_val(cur_start);
                     state = State.BeforeAttributeName;
                 } else if c == '&' {
+                    dirty_attr_val(cur_start);
                     consume_char_ref(true);
                 } else if c == '>' {
+                    finish_attr_val(cur_start);
                     state = State.Data;
                     emit_current_tag();
                 } else if c == 0 {
-                    push_cp(cur_attr_val, REPLACEMENT_CHAR);
+                    dirty_attr_val(cur_start);
+                    push_cp(scratch, REPLACEMENT_CHAR);
                 } else if c == EOF {
                     emit_eof();
                     return;
-                } else {
-                    push_cp(cur_attr_val, c);
+                } else if cur_aval_dirty {
+                    push_cp(scratch, c);
                 }
             },
 
@@ -1344,9 +1531,9 @@ fn tokenize(
                     emit_eof();
                     return;
                 } else if c == 0 {
-                    push_cp(cur_data, REPLACEMENT_CHAR);
+                    push_cp(scratch, REPLACEMENT_CHAR);
                 } else {
-                    push_cp(cur_data, c);
+                    push_cp(scratch, c);
                 }
             },
 
@@ -1363,7 +1550,7 @@ fn tokenize(
                     return;
                 } else {
                     start_comment();
-                    push_cp(cur_data, '?');
+                    push_cp(scratch, '?');
                     pos = cur_start;
                     state = State.BogusComment;
                 }
@@ -1373,19 +1560,22 @@ fn tokenize(
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if is_ascii_ws(c) {
+                    finish_pi_target();
                     state = State.BeforeProcessingInstructionData;
                 } else if c == '?' {
+                    finish_pi_target();
                     state = State.ProcessingInstructionEnd;
                 } else if c == '>' {
+                    finish_pi_target();
                     state = State.Data;
                     emit_current_pi();
                 } else if c == 0 {
-                    push_cp(cur_tag_name, REPLACEMENT_CHAR);
+                    push_cp(scratch, REPLACEMENT_CHAR);
                 } else if c == EOF {
                     emit_eof();
                     return;
                 } else {
-                    push_cp(cur_tag_name, c);
+                    push_cp(scratch, c);
                 }
             },
 
@@ -1418,12 +1608,12 @@ fn tokenize(
                     state = State.Data;
                     emit_current_pi();
                 } else if c == 0 {
-                    push_cp(cur_data, REPLACEMENT_CHAR);
+                    push_cp(scratch, REPLACEMENT_CHAR);
                 } else if c == EOF {
                     emit_eof();
                     return;
                 } else {
-                    push_cp(cur_data, c);
+                    push_cp(scratch, c);
                 }
             },
 
@@ -1435,12 +1625,12 @@ fn tokenize(
                     state = State.Data;
                     emit_current_pi();
                 } else if c == '?' {
-                    push_cp(cur_data, '?');
+                    push_cp(scratch, '?');
                 } else if c == EOF {
                     emit_eof();
                     return;
                 } else {
-                    push_cp(cur_data, '?');
+                    push_cp(scratch, '?');
                     pos = cur_start;
                     state = State.ProcessingInstructionData;
                 }
@@ -1492,7 +1682,7 @@ fn tokenize(
                     emit_eof();
                     return;
                 } else {
-                    push_cp(cur_data, '-');
+                    push_cp(scratch, '-');
                     pos = cur_start;
                     state = State.Comment;
                 }
@@ -1502,18 +1692,18 @@ fn tokenize(
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if c == '<' {
-                    push_cp(cur_data, '<');
+                    push_cp(scratch, '<');
                     state = State.CommentLessThanSign;
                 } else if c == '-' {
                     state = State.CommentEndDash;
                 } else if c == 0 {
-                    push_cp(cur_data, REPLACEMENT_CHAR);
+                    push_cp(scratch, REPLACEMENT_CHAR);
                 } else if c == EOF {
                     emit_current_comment();
                     emit_eof();
                     return;
                 } else {
-                    push_cp(cur_data, c);
+                    push_cp(scratch, c);
                 }
             },
 
@@ -1522,10 +1712,10 @@ fn tokenize(
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if c == '!' {
-                    push_cp(cur_data, '!');
+                    push_cp(scratch, '!');
                     state = State.CommentLessThanSignBang;
                 } else if c == '<' {
-                    push_cp(cur_data, '<');
+                    push_cp(scratch, '<');
                 } else {
                     pos = cur_start;
                     state = State.Comment;
@@ -1580,7 +1770,7 @@ fn tokenize(
                     emit_eof();
                     return;
                 } else {
-                    push_cp(cur_data, '-');
+                    push_cp(scratch, '-');
                     pos = cur_start;
                     state = State.Comment;
                 }
@@ -1596,14 +1786,14 @@ fn tokenize(
                 } else if c == '!' {
                     state = State.CommentEndBang;
                 } else if c == '-' {
-                    push_cp(cur_data, '-');
+                    push_cp(scratch, '-');
                 } else if c == EOF {
                     emit_current_comment();
                     emit_eof();
                     return;
                 } else {
-                    push_cp(cur_data, '-');
-                    push_cp(cur_data, '-');
+                    push_cp(scratch, '-');
+                    push_cp(scratch, '-');
                     pos = cur_start;
                     state = State.Comment;
                 }
@@ -1614,9 +1804,9 @@ fn tokenize(
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if c == '-' {
-                    push_cp(cur_data, '-');
-                    push_cp(cur_data, '-');
-                    push_cp(cur_data, '!');
+                    push_cp(scratch, '-');
+                    push_cp(scratch, '-');
+                    push_cp(scratch, '!');
                     state = State.CommentEndDash;
                 } else if c == '>' {
                     state = State.Data;
@@ -1626,9 +1816,9 @@ fn tokenize(
                     emit_eof();
                     return;
                 } else {
-                    push_cp(cur_data, '-');
-                    push_cp(cur_data, '-');
-                    push_cp(cur_data, '!');
+                    push_cp(scratch, '-');
+                    push_cp(scratch, '-');
+                    push_cp(scratch, '!');
                     pos = cur_start;
                     state = State.Comment;
                 }
@@ -1662,12 +1852,14 @@ fn tokenize(
                 } else if is_ascii_upper(c) {
                     start_doctype(false);
                     cur_dt_name_set = true;
-                    push_cp(cur_dt_name, c + 32);
+                    cur_dt_field_start = scratch.len;
+                    push_cp(scratch, c + 32);
                     state = State.DOCTYPEName;
                 } else if c == 0 {
                     start_doctype(false);
                     cur_dt_name_set = true;
-                    push_cp(cur_dt_name, REPLACEMENT_CHAR);
+                    cur_dt_field_start = scratch.len;
+                    push_cp(scratch, REPLACEMENT_CHAR);
                     state = State.DOCTYPEName;
                 } else if c == '>' {
                     start_doctype(true);
@@ -1681,7 +1873,8 @@ fn tokenize(
                 } else {
                     start_doctype(false);
                     cur_dt_name_set = true;
-                    push_cp(cur_dt_name, c);
+                    cur_dt_field_start = scratch.len;
+                    push_cp(scratch, c);
                     state = State.DOCTYPEName;
                 }
             },
@@ -1690,21 +1883,24 @@ fn tokenize(
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if is_ascii_ws(c) {
+                    cur_dt_name_ref = ref_scratch(cur_dt_field_start, scratch.len - cur_dt_field_start);
                     state = State.AfterDOCTYPEName;
                 } else if c == '>' {
+                    cur_dt_name_ref = ref_scratch(cur_dt_field_start, scratch.len - cur_dt_field_start);
                     state = State.Data;
                     emit_current_doctype();
                 } else if is_ascii_upper(c) {
-                    push_cp(cur_dt_name, c + 32);
+                    push_cp(scratch, c + 32);
                 } else if c == 0 {
-                    push_cp(cur_dt_name, REPLACEMENT_CHAR);
+                    push_cp(scratch, REPLACEMENT_CHAR);
                 } else if c == EOF {
+                    cur_dt_name_ref = ref_scratch(cur_dt_field_start, scratch.len - cur_dt_field_start);
                     cur_dt_quirks = true;
                     emit_current_doctype();
                     emit_eof();
                     return;
                 } else {
-                    push_cp(cur_dt_name, c);
+                    push_cp(scratch, c);
                 }
             },
 
@@ -1745,11 +1941,11 @@ fn tokenize(
                     state = State.BeforeDOCTYPEPublicIdentifier;
                 } else if c == '"' {
                     cur_dt_pub_set = true;
-                    cur_dt_pub.clear();
+                    cur_dt_field_start = scratch.len;
                     state = State.DOCTYPEPublicIdentifierDoubleQuoted;
                 } else if c == '\'' {
                     cur_dt_pub_set = true;
-                    cur_dt_pub.clear();
+                    cur_dt_field_start = scratch.len;
                     state = State.DOCTYPEPublicIdentifierSingleQuoted;
                 } else if c == '>' {
                     cur_dt_quirks = true;
@@ -1775,11 +1971,11 @@ fn tokenize(
                     // ignore
                 } else if c == '"' {
                     cur_dt_pub_set = true;
-                    cur_dt_pub.clear();
+                    cur_dt_field_start = scratch.len;
                     state = State.DOCTYPEPublicIdentifierDoubleQuoted;
                 } else if c == '\'' {
                     cur_dt_pub_set = true;
-                    cur_dt_pub.clear();
+                    cur_dt_field_start = scratch.len;
                     state = State.DOCTYPEPublicIdentifierSingleQuoted;
                 } else if c == '>' {
                     cur_dt_quirks = true;
@@ -1801,20 +1997,23 @@ fn tokenize(
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if c == '"' {
+                    cur_dt_pub_ref = ref_scratch(cur_dt_field_start, scratch.len - cur_dt_field_start);
                     state = State.AfterDOCTYPEPublicIdentifier;
                 } else if c == 0 {
-                    push_cp(cur_dt_pub, REPLACEMENT_CHAR);
+                    push_cp(scratch, REPLACEMENT_CHAR);
                 } else if c == '>' {
+                    cur_dt_pub_ref = ref_scratch(cur_dt_field_start, scratch.len - cur_dt_field_start);
                     cur_dt_quirks = true;
                     state = State.Data;
                     emit_current_doctype();
                 } else if c == EOF {
+                    cur_dt_pub_ref = ref_scratch(cur_dt_field_start, scratch.len - cur_dt_field_start);
                     cur_dt_quirks = true;
                     emit_current_doctype();
                     emit_eof();
                     return;
                 } else {
-                    push_cp(cur_dt_pub, c);
+                    push_cp(scratch, c);
                 }
             },
 
@@ -1822,20 +2021,23 @@ fn tokenize(
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if c == '\'' {
+                    cur_dt_pub_ref = ref_scratch(cur_dt_field_start, scratch.len - cur_dt_field_start);
                     state = State.AfterDOCTYPEPublicIdentifier;
                 } else if c == 0 {
-                    push_cp(cur_dt_pub, REPLACEMENT_CHAR);
+                    push_cp(scratch, REPLACEMENT_CHAR);
                 } else if c == '>' {
+                    cur_dt_pub_ref = ref_scratch(cur_dt_field_start, scratch.len - cur_dt_field_start);
                     cur_dt_quirks = true;
                     state = State.Data;
                     emit_current_doctype();
                 } else if c == EOF {
+                    cur_dt_pub_ref = ref_scratch(cur_dt_field_start, scratch.len - cur_dt_field_start);
                     cur_dt_quirks = true;
                     emit_current_doctype();
                     emit_eof();
                     return;
                 } else {
-                    push_cp(cur_dt_pub, c);
+                    push_cp(scratch, c);
                 }
             },
 
@@ -1850,11 +2052,11 @@ fn tokenize(
                     emit_current_doctype();
                 } else if c == '"' {
                     cur_dt_sys_set = true;
-                    cur_dt_sys.clear();
+                    cur_dt_field_start = scratch.len;
                     state = State.DOCTYPESystemIdentifierDoubleQuoted;
                 } else if c == '\'' {
                     cur_dt_sys_set = true;
-                    cur_dt_sys.clear();
+                    cur_dt_field_start = scratch.len;
                     state = State.DOCTYPESystemIdentifierSingleQuoted;
                 } else if c == EOF {
                     cur_dt_quirks = true;
@@ -1879,11 +2081,11 @@ fn tokenize(
                     emit_current_doctype();
                 } else if c == '"' {
                     cur_dt_sys_set = true;
-                    cur_dt_sys.clear();
+                    cur_dt_field_start = scratch.len;
                     state = State.DOCTYPESystemIdentifierDoubleQuoted;
                 } else if c == '\'' {
                     cur_dt_sys_set = true;
-                    cur_dt_sys.clear();
+                    cur_dt_field_start = scratch.len;
                     state = State.DOCTYPESystemIdentifierSingleQuoted;
                 } else if c == EOF {
                     cur_dt_quirks = true;
@@ -1905,11 +2107,11 @@ fn tokenize(
                     state = State.BeforeDOCTYPESystemIdentifier;
                 } else if c == '"' {
                     cur_dt_sys_set = true;
-                    cur_dt_sys.clear();
+                    cur_dt_field_start = scratch.len;
                     state = State.DOCTYPESystemIdentifierDoubleQuoted;
                 } else if c == '\'' {
                     cur_dt_sys_set = true;
-                    cur_dt_sys.clear();
+                    cur_dt_field_start = scratch.len;
                     state = State.DOCTYPESystemIdentifierSingleQuoted;
                 } else if c == '>' {
                     cur_dt_quirks = true;
@@ -1935,11 +2137,11 @@ fn tokenize(
                     // ignore
                 } else if c == '"' {
                     cur_dt_sys_set = true;
-                    cur_dt_sys.clear();
+                    cur_dt_field_start = scratch.len;
                     state = State.DOCTYPESystemIdentifierDoubleQuoted;
                 } else if c == '\'' {
                     cur_dt_sys_set = true;
-                    cur_dt_sys.clear();
+                    cur_dt_field_start = scratch.len;
                     state = State.DOCTYPESystemIdentifierSingleQuoted;
                 } else if c == '>' {
                     cur_dt_quirks = true;
@@ -1961,20 +2163,23 @@ fn tokenize(
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if c == '"' {
+                    cur_dt_sys_ref = ref_scratch(cur_dt_field_start, scratch.len - cur_dt_field_start);
                     state = State.AfterDOCTYPESystemIdentifier;
                 } else if c == 0 {
-                    push_cp(cur_dt_sys, REPLACEMENT_CHAR);
+                    push_cp(scratch, REPLACEMENT_CHAR);
                 } else if c == '>' {
+                    cur_dt_sys_ref = ref_scratch(cur_dt_field_start, scratch.len - cur_dt_field_start);
                     cur_dt_quirks = true;
                     state = State.Data;
                     emit_current_doctype();
                 } else if c == EOF {
+                    cur_dt_sys_ref = ref_scratch(cur_dt_field_start, scratch.len - cur_dt_field_start);
                     cur_dt_quirks = true;
                     emit_current_doctype();
                     emit_eof();
                     return;
                 } else {
-                    push_cp(cur_dt_sys, c);
+                    push_cp(scratch, c);
                 }
             },
 
@@ -1982,20 +2187,23 @@ fn tokenize(
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if c == '\'' {
+                    cur_dt_sys_ref = ref_scratch(cur_dt_field_start, scratch.len - cur_dt_field_start);
                     state = State.AfterDOCTYPESystemIdentifier;
                 } else if c == 0 {
-                    push_cp(cur_dt_sys, REPLACEMENT_CHAR);
+                    push_cp(scratch, REPLACEMENT_CHAR);
                 } else if c == '>' {
+                    cur_dt_sys_ref = ref_scratch(cur_dt_field_start, scratch.len - cur_dt_field_start);
                     cur_dt_quirks = true;
                     state = State.Data;
                     emit_current_doctype();
                 } else if c == EOF {
+                    cur_dt_sys_ref = ref_scratch(cur_dt_field_start, scratch.len - cur_dt_field_start);
                     cur_dt_quirks = true;
                     emit_current_doctype();
                     emit_eof();
                     return;
                 } else {
-                    push_cp(cur_dt_sys, c);
+                    push_cp(scratch, c);
                 }
             },
 
@@ -2033,6 +2241,16 @@ fn tokenize(
             },
 
             CDATASection => {
+                let run_start = pos;
+                while pos < input.len {
+                    let b = input[pos];
+                    if b == ']' || b == 0x0D { break; }
+                    pos++;
+                }
+                if pos > run_start {
+                    emit_char_ref_slice(ref_input(run_start, pos - run_start));
+                    continue;
+                }
                 let c, next_pos = decode_cp(input, pos);
                 pos = next_pos;
                 if c == ']' {
