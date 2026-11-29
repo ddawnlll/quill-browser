@@ -15,15 +15,14 @@ fn main() {
     }
 
     let path = argv[1];
-    var input: u8[>..] = [];
-    guard read_file(path, input) else {
+    var doc = dom::Document {};
+    guard read_file(path, doc.source_buf) else {
         print("quill: cannot read file: ", path);
         exit(1);
     }
 
-    var doc = dom::Document {};
     let t0 = clock_ns();
-    builder::build_document(input, doc);
+    builder::build_from_source(doc);
     let dt_ms = ((clock_ns() - t0) as f64) / 1000000.0;
 
     var tree_out: u8[>..] = [];
@@ -42,7 +41,7 @@ fn main() {
     }
 
     print("=== STATS ===");
-    print("file: ", path, " (", input.len, " bytes)");
+    print("file: ", path, " (", doc.source_buf.len, " bytes)");
     print("nodes: ", doc.live_count, " (sizeof(Node)=", dom::node_sizeof(), " B)");
     print("attrs: ", doc.attrs.len, " (sizeof(DomAttr)=", dom::attr_sizeof(), " B)");
     print("interned_strings: ", doc.str_spans.len - 1, " (", doc.str_bytes.len, " bytes)");
@@ -52,6 +51,7 @@ fn main() {
     print("  attrs_array: ", bytes_of(doc.attrs).len, " B");
     print("  text_buffer: ", bytes_of(doc.text_buf).len, " B");
     print("  string_pool: ", bytes_of(doc.str_bytes).len + bytes_of(doc.str_spans).len + bytes_of(doc.str_buckets).len, " B");
+    print("  source_buf:  ", bytes_of(doc.source_buf).len, " B");
     var tbuf: u8[>..] = [];
     format(tbuf, "build_time_ms: ");
     format_flt(tbuf, dt_ms, 3);

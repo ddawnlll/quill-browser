@@ -49,12 +49,21 @@ recursive fn dump_node(doc: dom::Document&, idx: u32, depth: i64, out: u8[>..]&)
             out.append("<!-- ");
             out.append(dom::node_text(doc, idx));
             out.append(" -->\n");
+        } else if n.kind == dom::KIND_PI {
+            out.append("<?");
+            out.append(dom::node_text(doc, idx));
+            out.append("?>\n");
+        } else if n.kind == dom::KIND_FRAGMENT {
+            out.append("content\n");
         } else if n.kind == dom::KIND_TEXT {
             out.push('"');
             out.append(dom::node_text(doc, idx));
             out.append("\"\n");
         } else if n.kind == dom::KIND_ELEMENT {
             out.push('<');
+            let ns = dom::node_ns(n);
+            if ns == dom::NS_SVG { out.append("svg "); }
+            else if ns == dom::NS_MATHML { out.append("math "); }
             out.append(dom::interned_str(doc, n.tag));
             out.append(">\n");
 
@@ -98,9 +107,8 @@ recursive fn dump_node(doc: dom::Document&, idx: u32, depth: i64, out: u8[>..]&)
 
 fn dump_html5lib(doc: dom::Document&, out: u8[>..]&) {
     out.clear();
-    let root = dom::resolve(doc, doc.root_handle);
-    if root != dom::NONE {
-        dump_node(doc, root, 0, out);
+    if doc.root_dense != dom::NONE {
+        dump_node(doc, doc.root_dense, 0, out);
     }
 }
 
@@ -109,8 +117,6 @@ struct Stats {
     failed: i64 = 0,
     xfail_script: i64 = 0,
     xfail_fragment: i64 = 0,
-    xfail_foreign: i64 = 0,
-    xfail_template: i64 = 0,
 }
 
 fn next_line(s: const u8[:], pos: i64) -> const u8[:], i64 {
@@ -127,10 +133,6 @@ fn run_dat_file(path: const u8[:], fname: const u8[:], st: Stats&, verbose: bool
         print("ERROR: cannot read ", path);
         return;
     }
-
-    let is_foreign_file = fname == "svg.dat" || fname == "math.dat" ||
-                          fname == "foreign-fragment.dat" || fname == "namespace-sensitivity.dat";
-    let is_template_file = fname == "template.dat";
 
     var file_passed: i64 = 0;
     var file_failed: i64 = 0;
@@ -199,7 +201,7 @@ fn run_dat_file(path: const u8[:], fname: const u8[:], st: Stats&, verbose: bool
             exp_buf.push('\n');
         }
 
-        // Classify out-of-scope cases as explicit XFAIL
+        // Classify out-of-scope cases as explicit XFAIL (#script-on and #document-fragment are M3)
         if is_script_on {
             st.xfail_script++;
             file_xfail++;
@@ -207,16 +209,6 @@ fn run_dat_file(path: const u8[:], fname: const u8[:], st: Stats&, verbose: bool
         }
         if is_fragment {
             st.xfail_fragment++;
-            file_xfail++;
-            continue;
-        }
-        if is_foreign_file || contains(exp_buf, "<svg ") || contains(exp_buf, "<math ") {
-            st.xfail_foreign++;
-            file_xfail++;
-            continue;
-        }
-        if is_template_file || contains(exp_buf, "<template>") || contains(exp_buf, "|   content\n") || contains(exp_buf, "  content\n") {
-            st.xfail_template++;
             file_xfail++;
             continue;
         }
@@ -275,15 +267,13 @@ fn main() {
     };
 
     let in_scope = st.passed + st.failed;
-    let total_xfail = st.xfail_script + st.xfail_fragment + st.xfail_foreign + st.xfail_template;
+    let total_xfail = st.xfail_script + st.xfail_fragment;
     let grand_total = in_scope + total_xfail;
 
     print("---");
     print("IN-SCOPE: ", st.passed, "/", in_scope, " (failed=", st.failed, ")");
     print("XFAIL:    ", total_xfail,
           " (script-on=", st.xfail_script,
-          ", fragment=", st.xfail_fragment,
-          ", svg/math=", st.xfail_foreign,
-          ", template=", st.xfail_template, ")");
+          ", fragment=", st.xfail_fragment, ")");
     print("TOTAL:    ", grand_total);
 }

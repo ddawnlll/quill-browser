@@ -13,20 +13,31 @@ let KIND_ELEMENT: u8 = 1;
 let KIND_TEXT: u8 = 2;
 let KIND_COMMENT: u8 = 3;
 let KIND_DOCTYPE: u8 = 4;
+let KIND_FRAGMENT: u8 = 5;
+let KIND_PI: u8 = 6;
 let KIND_DEAD: u8 = 255;
+
+// Node.flags bits
+let FLAG_TEXT_IN_INPUT: u8 = 1; // bit 0: KIND_TEXT data/aux points into Document.source_buf (zero-copy)
+let NS_HTML: u8 = 0;            // bits 1..2: element namespace
+let NS_SVG: u8 = 1;
+let NS_MATHML: u8 = 2;
+
+fn node_ns(n: Node) -> u8 { (n.flags >> 1) & 3 }
+fn make_ns_flags(ns: u8) -> u8 { (ns & 3) << 1 }
 
 // Target: 32 bytes/node (7 * u32 + u16 + u8 + u8 = 32 bytes, naturally aligned).
 struct Node {
     parent: u32,
     first_child: u32,
     next_sibling: u32,
-    slot_id: u32,      // back-pointer into slots[] for O(1) compaction
-    style: u32,        // shared style table index (reserved for M1)
-    data: u32,         // Element: attr_start; Text/Comment/Doctype: text_start
-    aux: u32,          // Element: attr_len;   Text/Comment/Doctype: text_len
+    slot_id: u32,      // NONE until first Handle is requested (lazy slot allocation)
+    style: u32,        // shared style table index (reserved for M1b)
+    data: u32,         // Element: attr_start; Text/Comment/Doctype/PI: text_start (or source_buf offset)
+    aux: u32,          // Element: attr_len;   Text/Comment/Doctype/PI: text_len
     tag: u16,          // interned tag name ID (0 for non-element)
     kind: u8,          // KIND_*
-    flags: u8,         // reserved
+    flags: u8,         // bit 0 = FLAG_TEXT_IN_INPUT, bits 1..2 = NS_*
 }
 
 // External 64-bit generational handle (Monograf §5).
@@ -66,6 +77,7 @@ root struct Document {
     // Element attributes & text content pools (repacked on compaction)
     attrs: DomAttr[>..<] = [],
     text_buf: u8[>..<] = [],
+    source_buf: u8[>..] = [],
 
     // Interned string pool (tag names & attribute names)
     str_bytes: u8[>..] = [],
@@ -74,6 +86,7 @@ root struct Document {
 
     live_count: u32 = 0,
     peak_used_bytes: i64 = 0,
+    root_dense: u32 = 0,
     root_handle: Handle = Handle { slot_id: 0, generation: 0 },
 }
 
@@ -97,7 +110,7 @@ fn attr_sizeof() -> i64 {
     return bytes_of(probe).len;
 }
 
-fn init(doc: Document&) {
+fn init_keep_source(doc: Document&) {
     doc.nodes.clear();
     doc.free_dense.clear();
     doc.slots.clear();
@@ -115,8 +128,16 @@ fn init(doc: Document&) {
     doc.str_spans.push(StrSpan { start: 0, len: 0, hash: 0 });
     doc.str_buckets.resize(64, NONE);
 
-    // Create root Document node
-    doc.root_handle = create_node(doc, KIND_DOCUMENT, 0, 0, 0);
+    // Create root Document node lazily (no slot allocated until handle requested)
+    doc.root_dense = create_node_dense(doc, KIND_DOCUMENT, 0, 0, 0, 0);
+    doc.root_handle = Handle { slot_id: NONE, generation: 0 };
+}
+
+fn init(doc: Document&) {
+    doc.source_buf.clear();
+    init_keep_source(doc);
+    // Keep root_handle valid for callers that use doc.root_handle directly
+    doc.root_handle = handle_of_dense(doc, doc.root_dense);
 }
 
 // --- String interning pool --------------------------------------------------
@@ -184,20 +205,24 @@ fn is_valid(doc: Document&, h: Handle) -> bool {
     resolve(doc, h) != NONE
 }
 
+// Lazily allocates a generational slot for dense_idx on first request.
 fn handle_of_dense(doc: Document&, dense_idx: u32) -> Handle {
-    let sid = doc.nodes[dense_idx].slot_id;
+    var sid = doc.nodes[dense_idx].slot_id;
+    if sid == NONE {
+        if doc.free_slots.len > 0 {
+            sid = doc.free_slots.pop();
+        } else {
+            sid = doc.slots.len as! u32;
+            doc.slots.push(SlotEntry { generation: doc.min_new_generation, dense_index: NONE });
+        }
+        doc.nodes[dense_idx].slot_id = sid;
+        doc.slots[sid].dense_index = dense_idx;
+    }
     return Handle { slot_id: sid, generation: doc.slots[sid].generation };
 }
 
-fn create_node(doc: Document&, kind: u8, tag: u16, data: u32, aux: u32) -> Handle {
-    var sid: u32 = 0;
-    if doc.free_slots.len > 0 {
-        sid = doc.free_slots.pop();
-    } else {
-        sid = doc.slots.len as! u32;
-        doc.slots.push(SlotEntry { generation: doc.min_new_generation, dense_index: NONE });
-    }
-
+// Allocates a node in nodes[] WITHOUT allocating a slot in slots[] (lazy slot).
+fn create_node_dense(doc: Document&, kind: u8, tag: u16, data: u32, aux: u32, flags: u8) -> u32 {
     var dense: u32 = 0;
     if doc.free_dense.len > 0 {
         dense = doc.free_dense.pop();
@@ -205,13 +230,13 @@ fn create_node(doc: Document&, kind: u8, tag: u16, data: u32, aux: u32) -> Handl
             parent: NONE,
             first_child: NONE,
             next_sibling: NONE,
-            slot_id: sid,
+            slot_id: NONE,
             style: 0,
             data: data,
             aux: aux,
             tag: tag,
             kind: kind,
-            flags: 0,
+            flags: flags,
         };
     } else {
         dense = doc.nodes.len as! u32;
@@ -219,19 +244,41 @@ fn create_node(doc: Document&, kind: u8, tag: u16, data: u32, aux: u32) -> Handl
             parent: NONE,
             first_child: NONE,
             next_sibling: NONE,
-            slot_id: sid,
+            slot_id: NONE,
             style: 0,
             data: data,
             aux: aux,
             tag: tag,
             kind: kind,
-            flags: 0,
+            flags: flags,
         });
     }
-
-    doc.slots[sid].dense_index = dense;
     doc.live_count++;
-    return Handle { slot_id: sid, generation: doc.slots[sid].generation };
+    return dense;
+}
+
+fn create_node(doc: Document&, kind: u8, tag: u16, data: u32, aux: u32) -> Handle {
+    let dense = create_node_dense(doc, kind, tag, data, aux, 0);
+    return handle_of_dense(doc, dense);
+}
+
+fn create_text_from_source(doc: Document&, start: u32, len: u32) -> u32 {
+    return create_node_dense(doc, KIND_TEXT, 0, start, len, FLAG_TEXT_IN_INPUT);
+}
+
+fn create_text_dense(doc: Document&, content: const u8[:]) -> u32 {
+    let start = doc.text_buf.len as! u32;
+    doc.text_buf.append(content);
+    return create_node_dense(doc, KIND_TEXT, 0, start, content.len as! u32, 0);
+}
+
+fn create_pi_dense(doc: Document&, target: const u8[:], data: const u8[:]) -> u32 {
+    let start = doc.text_buf.len as! u32;
+    doc.text_buf.append(target);
+    doc.text_buf.push(' ');
+    doc.text_buf.append(data);
+    let len = (doc.text_buf.len as! u32) - start;
+    return create_node_dense(doc, KIND_PI, 0, start, len, 0);
 }
 
 fn create_element(doc: Document&, tag_name: const u8[:]) -> Handle {
@@ -257,7 +304,13 @@ fn create_doctype(doc: Document&, name: const u8[:]) -> Handle {
     return create_node(doc, KIND_DOCTYPE, 0, start, name.len as! u32);
 }
 
-fn create_doctype_full(doc: Document&, name: const u8[:], pub_id: const u8[:], sys_id: const u8[:], has_pub: bool, has_sys: bool) -> Handle {
+fn create_comment_dense(doc: Document&, content: const u8[:]) -> u32 {
+    let start = doc.text_buf.len as! u32;
+    doc.text_buf.append(content);
+    return create_node_dense(doc, KIND_COMMENT, 0, start, content.len as! u32, 0);
+}
+
+fn create_doctype_full_dense(doc: Document&, name: const u8[:], pub_id: const u8[:], sys_id: const u8[:], has_pub: bool, has_sys: bool) -> u32 {
     let start = doc.text_buf.len as! u32;
     doc.text_buf.append(name);
     if (has_pub && pub_id.len > 0) || (has_sys && sys_id.len > 0) {
@@ -268,7 +321,7 @@ fn create_doctype_full(doc: Document&, name: const u8[:], pub_id: const u8[:], s
         doc.text_buf.push('"');
     }
     let len = (doc.text_buf.len as! u32) - start;
-    return create_node(doc, KIND_DOCTYPE, 0, start, len);
+    return create_node_dense(doc, KIND_DOCTYPE, 0, start, len, 0);
 }
 
 fn add_attr_if_missing(doc: Document&, idx: u32, name: const u8[:], value: const u8[:]) {
@@ -290,8 +343,7 @@ fn add_attr_if_missing(doc: Document&, idx: u32, name: const u8[:], value: const
 
 fn clone_element(doc: Document&, src_idx: u32) -> u32 {
     let tid = doc.nodes[src_idx].tag;
-    let h = create_node(doc, KIND_ELEMENT, tid, 0, 0);
-    let dst = resolve(doc, h);
+    let dst = create_node_dense(doc, KIND_ELEMENT, tid, 0, 0, doc.nodes[src_idx].flags);
     let astart: i64 = doc.nodes[src_idx].data;
     let alen: i64 = doc.nodes[src_idx].aux;
     if alen > 0 {
@@ -411,6 +463,7 @@ fn set_text(doc: Document&, h: Handle, content: const u8[:]) -> bool {
     doc.text_buf.append(content);
     doc.nodes[idx].data = start;
     doc.nodes[idx].aux = content.len as! u32;
+    doc.nodes[idx].flags = doc.nodes[idx].flags & (~FLAG_TEXT_IN_INPUT);
     return true;
 }
 
@@ -443,6 +496,9 @@ fn set_attr(doc: Document&, h: Handle, name: const u8[:], value: const u8[:]) ->
 fn node_text(doc: Document&, dense_idx: u32) -> const u8[:] {
     let n = doc.nodes[dense_idx];
     let a: i64 = n.data;
+    if (n.flags & FLAG_TEXT_IN_INPUT) != 0 {
+        return doc.source_buf[a..a + n.aux];
+    }
     return doc.text_buf[a..a + n.aux];
 }
 
@@ -508,11 +564,14 @@ fn remove_subtree(doc: Document&, h: Handle) -> bool {
             ch = doc.nodes[ch].next_sibling;
         }
         let sid = doc.nodes[idx].slot_id;
-        doc.slots[sid].generation++;
-        doc.slots[sid].dense_index = NONE;
-        doc.free_slots.push(sid);
+        if sid != NONE {
+            doc.slots[sid].generation++;
+            doc.slots[sid].dense_index = NONE;
+            doc.free_slots.push(sid);
+        }
 
         doc.nodes[idx].kind = KIND_DEAD;
+        doc.nodes[idx].slot_id = NONE;
         doc.nodes[idx].parent = NONE;
         doc.nodes[idx].first_child = NONE;
         doc.nodes[idx].next_sibling = NONE;
@@ -578,7 +637,18 @@ fn compact(doc: Document&) -> bool {
             } else {
                 n.data = 0;
             }
-        } else if n.kind == KIND_TEXT || n.kind == KIND_COMMENT || n.kind == KIND_DOCTYPE {
+        } else if n.kind == KIND_TEXT {
+            if (n.flags & FLAG_TEXT_IN_INPUT) == 0 {
+                if n.aux > 0 {
+                    let ts = new_text.len as! u32;
+                    let old_ts: i64 = n.data;
+                    new_text.append(doc.text_buf[old_ts..old_ts + n.aux]);
+                    n.data = ts;
+                } else {
+                    n.data = 0;
+                }
+            }
+        } else if n.kind == KIND_COMMENT || n.kind == KIND_DOCTYPE || n.kind == KIND_PI {
             if n.aux > 0 {
                 let ts = new_text.len as! u32;
                 let old_ts: i64 = n.data;
@@ -590,7 +660,12 @@ fn compact(doc: Document&) -> bool {
         }
 
         doc.nodes[dst] = n;
-        doc.slots[n.slot_id].dense_index = dst;
+        if n.slot_id != NONE {
+            doc.slots[n.slot_id].dense_index = dst;
+        }
+    }
+    if doc.root_dense != NONE && doc.root_dense < old_len {
+        doc.root_dense = old_to_new[doc.root_dense];
     }
 
     doc.nodes.resize(write_idx, default<Node>());

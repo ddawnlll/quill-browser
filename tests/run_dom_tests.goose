@@ -121,11 +121,17 @@ fn test_simplified_tree_builder() {
     builder::build_document(sample, doc);
 
     assert(doc.live_count > 8);
+    // Lazy slots: parsing allocates ZERO slots until a Handle is explicitly requested!
+    assert(doc.slots.len == 0);
+    let h = dom::handle_of_dense(doc, doc.root_dense);
+    assert(doc.slots.len == 1);
+    assert(dom::resolve(doc, h) == doc.root_dense);
+
     var txt: u8[>..] = [];
     builder::extract_text(doc, txt);
     assert(find(txt, "Hello & welcome!") >= 0);
     assert(find(txt, "Line 2") >= 0);
-    print("test_simplified_tree_builder: PASS (live_nodes=", doc.live_count, ", mem=", dom::memory_bytes(doc), " B)");
+    print("test_simplified_tree_builder: PASS (live_nodes=", doc.live_count, ", slots=", doc.slots.len, ", mem=", dom::memory_bytes(doc), " B)");
 }
 
 fn test_trim_memory_and_tail_slot_aba() {

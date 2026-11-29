@@ -22,6 +22,7 @@ namespace builder;
 import std;
 import html;
 import .dom;
+import .foreign;
 
 enum Mode {
     Initial,
@@ -41,6 +42,7 @@ enum Mode {
     InCell,
     InSelect,
     InSelectInTable,
+    InTemplate,
     AfterBody,
     InFrameset,
     AfterFrameset,
@@ -59,12 +61,12 @@ struct Tags {
     frameset: u16, h1: u16, h2: u16, h3: u16, h4: u16, h5: u16, h6: u16,
     head: u16, header: u16, hgroup: u16, hr: u16, html: u16, i: u16,
     iframe: u16, image: u16, img: u16, input: u16, keygen: u16, li: u16,
-    link: u16, listing: u16, main: u16, marquee: u16, menu: u16, meta: u16,
+    link: u16, listing: u16, main: u16, marquee: u16, math: u16, menu: u16, meta: u16,
     nav: u16, nobr: u16, noembed: u16, noframes: u16, noscript: u16, object: u16,
     ol: u16, optgroup: u16, option: u16, p: u16, param: u16, plaintext: u16,
     pre: u16, rb: u16, rp: u16, rt: u16, rtc: u16, ruby: u16, s: u16, script: u16,
     search: u16, section: u16, select: u16, small: u16, source: u16, strike: u16,
-    strong: u16, style: u16, summary: u16, table: u16, tbody: u16, td: u16,
+    strong: u16, style: u16, summary: u16, svg: u16, table: u16, tbody: u16, td: u16,
     template: u16, textarea: u16, tfoot: u16, th: u16, thead: u16, title: u16,
     tr: u16, track: u16, tt: u16, u: u16, ul: u16, wbr: u16, xmp: u16,
 }
@@ -130,6 +132,7 @@ fn init_tags(doc: dom::Document&) -> Tags {
         listing: dom::intern(doc, "listing") as! u16,
         main: dom::intern(doc, "main") as! u16,
         marquee: dom::intern(doc, "marquee") as! u16,
+        math: dom::intern(doc, "math") as! u16,
         menu: dom::intern(doc, "menu") as! u16,
         meta: dom::intern(doc, "meta") as! u16,
         nav: dom::intern(doc, "nav") as! u16,
@@ -161,6 +164,7 @@ fn init_tags(doc: dom::Document&) -> Tags {
         strong: dom::intern(doc, "strong") as! u16,
         style: dom::intern(doc, "style") as! u16,
         summary: dom::intern(doc, "summary") as! u16,
+        svg: dom::intern(doc, "svg") as! u16,
         table: dom::intern(doc, "table") as! u16,
         tbody: dom::intern(doc, "tbody") as! u16,
         td: dom::intern(doc, "td") as! u16,
@@ -248,33 +252,54 @@ let SCOPE_BUTTON: u8 = 2;
 let SCOPE_TABLE: u8 = 3;
 let SCOPE_SELECT: u8 = 4;
 
-fn is_scope_barrier(t: Tags, id: u16, kind: u8) -> bool {
+fn is_scope_barrier_node(doc: dom::Document&, t: Tags, idx: u32, kind: u8) -> bool {
+    let n = doc.nodes[idx];
+    let ns = dom::node_ns(n);
+    let id = n.tag;
     if kind == SCOPE_SELECT {
-        return id != t.optgroup && id != t.option;
+        return ns != dom::NS_HTML || (id != t.optgroup && id != t.option);
     }
     if kind == SCOPE_TABLE {
-        return id == t.html || id == t.table || id == t.template;
+        return ns == dom::NS_HTML && (id == t.html || id == t.table || id == t.template);
     }
-    if id == t.applet || id == t.caption || id == t.html || id == t.table ||
-       id == t.td || id == t.th || id == t.marquee || id == t.object || id == t.template {
-        return true;
+    if ns == dom::NS_HTML {
+        if id == t.applet || id == t.caption || id == t.html || id == t.table ||
+           id == t.td || id == t.th || id == t.marquee || id == t.object || id == t.template {
+            return true;
+        }
+        if kind == SCOPE_LIST_ITEM && (id == t.ol || id == t.ul) { return true; }
+        if kind == SCOPE_BUTTON && id == t.button { return true; }
+        return false;
     }
-    if kind == SCOPE_LIST_ITEM && (id == t.ol || id == t.ul) { return true; }
-    if kind == SCOPE_BUTTON && id == t.button { return true; }
+    let name = dom::interned_str(doc, id);
+    if ns == dom::NS_MATHML {
+        return foreign::is_mathml_text_integration_tag(name) || name == "annotation-xml";
+    }
+    if ns == dom::NS_SVG {
+        return foreign::is_svg_html_integration_tag(name);
+    }
     return false;
 }
 
 fn build_document(input: const u8[:], doc: dom::Document&) {
-    dom::init(doc);
-    let t = init_tags(doc);
-    let root_idx = dom::resolve(doc, doc.root_handle);
+    doc.source_buf.clear();
+    doc.source_buf.append(input);
+    build_from_source(doc);
+}
 
-    // Ephemeral O(1) last-child cache per dense node (freed when build_document returns)
+fn build_from_source(doc: dom::Document&) {
+    dom::init_keep_source(doc);
+    let input = doc.source_buf;
+    let t = init_tags(doc);
+    let root_idx = doc.root_dense;
+
+    // Ephemeral O(1) last-child cache per dense node (freed when build_from_source returns)
     var last_ch: u32[>..] = [];
     last_ch.push(dom::NONE); // root_idx = 0
 
     var open_el: u32[>..<] = [];
     var afe: AfeEntry[>..<] = [];
+    var template_modes: Mode[>..<] = [];
 
     var mode = Mode.Initial;
     var orig_mode = Mode.Initial;
@@ -371,9 +396,9 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
     fn in_scope(target: u16, kind: u8) -> bool {
         var i = open_el.len - 1;
         while i >= 0 {
-            let tid = doc.nodes[open_el[i]].tag;
-            if tid == target { return true; }
-            if is_scope_barrier(t, tid, kind) { return false; }
+            let idx = open_el[i];
+            if dom::node_ns(doc.nodes[idx]) == dom::NS_HTML && doc.nodes[idx].tag == target { return true; }
+            if is_scope_barrier_node(doc, t, idx, kind) { return false; }
             i--;
         }
         return false;
@@ -382,9 +407,9 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
     fn heading_in_scope() -> bool {
         var i = open_el.len - 1;
         while i >= 0 {
-            let tid = doc.nodes[open_el[i]].tag;
-            if is_heading(t, tid) { return true; }
-            if is_scope_barrier(t, tid, SCOPE_DEFAULT) { return false; }
+            let idx = open_el[i];
+            if dom::node_ns(doc.nodes[idx]) == dom::NS_HTML && is_heading(t, doc.nodes[idx].tag) { return true; }
+            if is_scope_barrier_node(doc, t, idx, SCOPE_DEFAULT) { return false; }
             i--;
         }
         return false;
@@ -393,7 +418,8 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
     fn has_on_stack(target: u16) -> bool {
         var i = open_el.len - 1;
         while i >= 0 {
-            if doc.nodes[open_el[i]].tag == target { return true; }
+            let idx = open_el[i];
+            if dom::node_ns(doc.nodes[idx]) == dom::NS_HTML && doc.nodes[idx].tag == target { return true; }
             i--;
         }
         return false;
@@ -402,7 +428,7 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
     fn pop_until(target: u16) {
         while open_el.len > 0 {
             let top = open_el.pop();
-            if doc.nodes[top].tag == target { break; }
+            if dom::node_ns(doc.nodes[top]) == dom::NS_HTML && doc.nodes[top].tag == target { break; }
         }
     }
 
@@ -422,27 +448,36 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
         }
     }
 
-    // Appropriate place for inserting a node (WHATWG 13.2.6.1, with foster parenting).
-    // Returns (parent_idx, before_ref_idx).
+    // Appropriate place for inserting a node (WHATWG 13.2.6.1, with foster parenting & <template> fragment).
     fn insertion_target() -> u32, u32 {
         let cur = current_node();
-        if foster_parenting && open_el.len > 0 && is_table_foster_parent(t, doc.nodes[cur].tag) {
+        if foster_parenting && open_el.len > 0 && dom::node_ns(doc.nodes[cur]) == dom::NS_HTML && is_table_foster_parent(t, doc.nodes[cur].tag) {
+            var last_tbl: i64 = -1;
+            var last_tmpl: i64 = -1;
             var ti = open_el.len - 1;
             while ti >= 0 {
-                if doc.nodes[open_el[ti]].tag == t.table {
-                    let tbl = open_el[ti];
-                    let tp = doc.nodes[tbl].parent;
-                    if tp != dom::NONE {
-                        return tp, tbl;
-                    }
-                    if ti > 0 {
-                        return open_el[ti - 1], dom::NONE;
-                    }
-                    return open_el[0], dom::NONE;
+                let n = doc.nodes[open_el[ti]];
+                if dom::node_ns(n) == dom::NS_HTML {
+                    if last_tbl < 0 && n.tag == t.table { last_tbl = ti; }
+                    if last_tmpl < 0 && n.tag == t.template { last_tmpl = ti; }
                 }
                 ti--;
             }
+            if last_tmpl >= 0 && (last_tbl < 0 || last_tmpl > last_tbl) {
+                let tmpl = open_el[last_tmpl];
+                return doc.nodes[tmpl].first_child, dom::NONE;
+            }
+            if last_tbl >= 0 {
+                let tbl = open_el[last_tbl];
+                let tp = doc.nodes[tbl].parent;
+                if tp != dom::NONE { return tp, tbl; }
+                if last_tbl > 0 { return open_el[last_tbl - 1], dom::NONE; }
+                return open_el[0], dom::NONE;
+            }
             return open_el[0], dom::NONE;
+        }
+        if open_el.len > 0 && dom::node_ns(doc.nodes[cur]) == dom::NS_HTML && doc.nodes[cur].tag == t.template {
+            return doc.nodes[cur].first_child, dom::NONE;
         }
         return cur, dom::NONE;
     }
@@ -452,11 +487,11 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
         fast_insert_before(p, node_idx, ref_idx);
     }
 
-    fn insert_text_at_target(s: const u8[:]) {
+    // Zero-copy text insertion: keeps (offset, len) in doc.source_buf unless entity/normalization/merge forces text_buf.
+    fn insert_text_ref(s: const u8[:], from_source: bool, src_start: u32) {
         if s.len == 0 { return; }
         let p, ref_idx = insertion_target();
         if p == root_idx { return; }
-        // Check if immediately preceding sibling is KIND_TEXT
         let prev = if ref_idx == dom::NONE {
             ensure_last_ch(p);
             last_ch[p]
@@ -464,12 +499,29 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
             dom::prev_sibling_dense(doc, ref_idx)
         };
         if prev != dom::NONE && doc.nodes[prev].kind == dom::KIND_TEXT {
+            let prev_in_src = (doc.nodes[prev].flags & dom::FLAG_TEXT_IN_INPUT) != 0;
+            if prev_in_src && from_source && doc.nodes[prev].data + doc.nodes[prev].aux == src_start {
+                // Adjacent contiguous source slice: zero-copy coalesce!
+                doc.nodes[prev].aux += s.len as! u32;
+                return;
+            }
+            if prev_in_src {
+                // Materialize previous source slice + new chunk into text_buf
+                let old_s: i64 = doc.nodes[prev].data;
+                let old_l: i64 = doc.nodes[prev].aux;
+                let new_s = doc.text_buf.len as! u32;
+                doc.text_buf.append(doc.source_buf[old_s..old_s + old_l]);
+                doc.text_buf.append(s);
+                doc.nodes[prev].data = new_s;
+                doc.nodes[prev].aux = (old_l + s.len) as! u32;
+                doc.nodes[prev].flags = doc.nodes[prev].flags & (~dom::FLAG_TEXT_IN_INPUT);
+                return;
+            }
             if (doc.nodes[prev].data as i64) + doc.nodes[prev].aux == doc.text_buf.len {
                 doc.text_buf.append(s);
                 doc.nodes[prev].aux += s.len as! u32;
                 return;
             }
-            // Previous text node is not at end of text_buf (e.g. foster parenting): copy + append
             let old_s: i64 = doc.nodes[prev].data;
             let old_l: i64 = doc.nodes[prev].aux;
             let new_s = doc.text_buf.len as! u32;
@@ -479,19 +531,33 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
             doc.nodes[prev].aux = (old_l + s.len) as! u32;
             return;
         }
-        let h = dom::create_text(doc, s);
-        let idx = dom::resolve(doc, h);
+        let idx = if from_source {
+            dom::create_text_from_source(doc, src_start, s.len as! u32)
+        } else {
+            dom::create_text_dense(doc, s)
+        };
+        ensure_last_ch(idx);
         fast_insert_before(p, idx, ref_idx);
     }
 
-    fn create_el_with_attrs(tid: u16, attrs: html::StreamAttr[:], scratch: const u8[:]) -> u32 {
-        let h = dom::create_node(doc, dom::KIND_ELEMENT, tid, 0, 0);
-        let idx = dom::resolve(doc, h);
+    fn insert_text_at_target(s: const u8[:]) {
+        insert_text_ref(s, false, 0);
+    }
+
+    fn create_el_ns(tid: u16, ns: u8, attrs: html::StreamAttr[:], scratch: const u8[:]) -> u32 {
+        let idx = dom::create_node_dense(doc, dom::KIND_ELEMENT, tid, 0, 0, dom::make_ns_flags(ns));
         ensure_last_ch(idx);
         if attrs.len > 0 {
             let astart = doc.attrs.len as! u32;
             for ai in attrs.len {
-                let aname = html::ref_slice(input, scratch, attrs[ai].name);
+                var aname = html::ref_slice(input, scratch, attrs[ai].name);
+                if ns == dom::NS_SVG {
+                    aname = foreign::adjust_svg_attr(aname);
+                    aname = foreign::adjust_foreign_attr(aname);
+                } else if ns == dom::NS_MATHML {
+                    aname = foreign::adjust_mathml_attr(aname);
+                    aname = foreign::adjust_foreign_attr(aname);
+                }
                 let aval = html::ref_slice(input, scratch, attrs[ai].value);
                 dom::push_attr(doc, aname, aval);
             }
@@ -501,25 +567,47 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
         return idx;
     }
 
-    fn insert_el(tid: u16, attrs: html::StreamAttr[:], scratch: const u8[:]) -> u32 {
-        let idx = create_el_with_attrs(tid, attrs, scratch);
+    fn insert_el_ns(tid: u16, ns: u8, attrs: html::StreamAttr[:], scratch: const u8[:]) -> u32 {
+        let idx = create_el_ns(tid, ns, attrs, scratch);
         insert_node_at_target(idx);
         open_el.push(idx);
         return idx;
     }
 
+    fn insert_el(tid: u16, attrs: html::StreamAttr[:], scratch: const u8[:]) -> u32 {
+        insert_el_ns(tid, dom::NS_HTML, attrs, scratch)
+    }
+
     fn insert_empty_el(tid: u16) -> u32 {
-        let h = dom::create_node(doc, dom::KIND_ELEMENT, tid, 0, 0);
-        let idx = dom::resolve(doc, h);
+        let idx = dom::create_node_dense(doc, dom::KIND_ELEMENT, tid, 0, 0, 0);
         ensure_last_ch(idx);
         insert_node_at_target(idx);
         open_el.push(idx);
         return idx;
     }
 
+    fn insert_template_el(attrs: html::StreamAttr[:], scratch: const u8[:]) {
+        let idx = insert_el(t.template, attrs, scratch);
+        let frag = dom::create_node_dense(doc, dom::KIND_FRAGMENT, 0, 0, 0, 0);
+        ensure_last_ch(frag);
+        fast_append(idx, frag);
+        push_afe_marker();
+        mode = Mode.InTemplate;
+        template_modes.push(Mode.InTemplate);
+    }
+
     fn insert_comment(data: const u8[:], at_root: bool) {
-        let h = dom::create_comment(doc, data);
-        let idx = dom::resolve(doc, h);
+        let idx = dom::create_comment_dense(doc, data);
+        ensure_last_ch(idx);
+        if at_root {
+            fast_append(root_idx, idx);
+        } else {
+            insert_node_at_target(idx);
+        }
+    }
+
+    fn insert_pi(target: const u8[:], data: const u8[:], at_root: bool) {
+        let idx = dom::create_pi_dense(doc, target, data);
         ensure_last_ch(idx);
         if at_root {
             fast_append(root_idx, idx);
@@ -856,6 +944,10 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
             if tid == t.caption { mode = Mode.InCaption; return; }
             if tid == t.colgroup { mode = Mode.InColumnGroup; return; }
             if tid == t.table { mode = Mode.InTable; return; }
+            if tid == t.template {
+                mode = if template_modes.len > 0 { template_modes[template_modes.len - 1] } else { Mode.InTemplate };
+                return;
+            }
             if tid == t.head && !last { mode = Mode.InHead; return; }
             if tid == t.body { mode = Mode.InBody; return; }
             if tid == t.frameset { mode = Mode.InFrameset; return; }
@@ -898,8 +990,48 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
 
     // --- Main WHATWG Token Dispatcher (recursive for reprocess) ---
 
-    fn process_in_body_chars(s: const u8[:]) {
-        // Strip NUL bytes (parse error in InBody) and track frameset_ok
+    fn is_html_integration_point(idx: u32) -> bool {
+        let n = doc.nodes[idx];
+        let ns = dom::node_ns(n);
+        let name = dom::interned_str(doc, n.tag);
+        if ns == dom::NS_SVG {
+            return foreign::is_svg_html_integration_tag(name);
+        }
+        if ns == dom::NS_MATHML && name == "annotation-xml" {
+            let astart: i64 = n.data;
+            for k in n.aux {
+                let a = doc.attrs[astart + k];
+                if dom::interned_str(doc, a.name_id) == "encoding" {
+                    let v = dom::attr_value(doc, a);
+                    if foreign::eq_ascii_ci(v, "text/html") || foreign::eq_ascii_ci(v, "application/xhtml+xml") {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    fn is_mathml_text_integration_point(idx: u32) -> bool {
+        let n = doc.nodes[idx];
+        if dom::node_ns(n) != dom::NS_MATHML { return false; }
+        return foreign::is_mathml_text_integration_tag(dom::interned_str(doc, n.tag));
+    }
+
+    fn process_in_body_chars_ref(s: const u8[:], from_source: bool, src_start: u32) {
+        // Fast path: if no NUL bytes, single zero-copy insert!
+        var has_nul = false;
+        for c in s {
+            if c == 0 { has_nul = true; break; }
+            if !is_ws_byte(c) { frameset_ok = false; }
+        }
+        if !has_nul {
+            if s.len > 0 {
+                reconstruct_afe();
+                insert_text_ref(s, from_source, src_start);
+            }
+            return;
+        }
         var i: i64 = 0;
         while i < s.len {
             if s[i] == 0 { i++; continue; }
@@ -910,9 +1042,13 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
             }
             if i > start {
                 reconstruct_afe();
-                insert_text_at_target(s[start..i]);
+                insert_text_ref(s[start..i], from_source, src_start + (start as! u32));
             }
         }
+    }
+
+    fn process_in_body_chars(s: const u8[:]) {
+        process_in_body_chars_ref(s, false, 0);
     }
 
     fn process_token(
@@ -946,24 +1082,7 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
             },
         }
 
-        // Convert ProcessingInstruction to Comment for classic tree-construction compatibility
-        var cur_kind = tok.kind;
-        var pi_buf: u8[>..] = [];
-        var use_pi_buf = false;
-        match cur_kind {
-            ProcessingInstruction => {
-                cur_kind = html::TokenKind.Comment;
-                use_pi_buf = true;
-                pi_buf.push('?');
-                pi_buf.append(html::ref_slice(input, scratch, tok.name));
-                let pdata = html::ref_slice(input, scratch, tok.public_id);
-                if pdata.len > 0 {
-                    pi_buf.push(' ');
-                    pi_buf.append(pdata);
-                }
-            },
-            _ => {},
-        }
+        let cur_kind = tok.kind;
 
         fn cur_char_slice() -> const u8[:] {
             if char_override_active {
@@ -975,12 +1094,149 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
             return html::ref_slice(input, scratch, tok.name);
         }
 
+        fn cur_char_is_source() -> bool {
+            if char_override_active { return char_override_is_input; }
+            return tok.name.src == html::SRC_INPUT;
+        }
+
+        fn cur_char_src_start() -> u32 {
+            if char_override_active { return char_override_start as! u32; }
+            return tok.name.start;
+        }
+
+        // Update tokenizer allow_cdata on exit based on current node's namespace
+        defer {
+            foster_parenting = false;
+            ctrl.allow_cdata = open_el.len > 0 && dom::node_ns(doc.nodes[current_node()]) != dom::NS_HTML;
+        }
+
+        // WHATWG 13.2.6.1 Tree construction dispatcher: foreign content check
+        if open_el.len > 0 {
+            let acn = current_node();
+            let acn_ns = dom::node_ns(doc.nodes[acn]);
+            if acn_ns != dom::NS_HTML {
+                var use_html_rules = false;
+                match cur_kind {
+                    Eof => { use_html_rules = true; },
+                    Character => {
+                        if is_mathml_text_integration_point(acn) || is_html_integration_point(acn) {
+                            use_html_rules = true;
+                        }
+                    },
+                    StartTag => {
+                        let raw_name = html::ref_slice(input, scratch, tok.name);
+                        if is_mathml_text_integration_point(acn) && raw_name != "mglyph" && raw_name != "malignmark" {
+                            use_html_rules = true;
+                        } else if acn_ns == dom::NS_MATHML && dom::interned_str(doc, doc.nodes[acn].tag) == "annotation-xml" && raw_name == "svg" {
+                            use_html_rules = true;
+                        } else if is_html_integration_point(acn) {
+                            use_html_rules = true;
+                        }
+                    },
+                    _ => {},
+                }
+
+                if !use_html_rules {
+                    // WHATWG 13.2.6.5 Rules for parsing tokens in foreign content
+                    match cur_kind {
+                        Character => {
+                            let s = cur_char_slice();
+                            var has_nul = false;
+                            for c in s {
+                                if c == 0 { has_nul = true; break; }
+                                if !is_ws_byte(c) { frameset_ok = false; }
+                            }
+                            if !has_nul {
+                                insert_text_ref(s, cur_char_is_source(), cur_char_src_start());
+                            } else {
+                                var cleaned: u8[>..] = [];
+                                for c in s {
+                                    if c == 0 {
+                                        html::push_cp(cleaned, html::REPLACEMENT_CHAR);
+                                    } else {
+                                        if !is_ws_byte(c) { frameset_ok = false; }
+                                        cleaned.push(c);
+                                    }
+                                }
+                                insert_text_at_target(cleaned);
+                            }
+                            return;
+                        },
+                        Comment => {
+                            insert_comment(html::ref_slice(input, scratch, tok.name), false);
+                            return;
+                        },
+                        ProcessingInstruction => {
+                            insert_pi(html::ref_slice(input, scratch, tok.name), html::ref_slice(input, scratch, tok.public_id), false);
+                            return;
+                        },
+                        Doctype => { return; },
+                        StartTag => {
+                            let raw_name = html::ref_slice(input, scratch, tok.name);
+                            var is_breakout = foreign::is_breakout_tag(raw_name);
+                            if !is_breakout && raw_name == "font" {
+                                for ai in attrs.len {
+                                    let an = html::ref_slice(input, scratch, attrs[ai].name);
+                                    if an == "color" || an == "face" || an == "size" {
+                                        is_breakout = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if is_breakout {
+                                while open_el.len > 0 {
+                                    let top = current_node();
+                                    if dom::node_ns(doc.nodes[top]) == dom::NS_HTML ||
+                                       is_html_integration_point(top) ||
+                                       is_mathml_text_integration_point(top) {
+                                        break;
+                                    }
+                                    open_el.pop();
+                                }
+                                // Fall through to HTML insertion mode rules!
+                            } else {
+                                let adj_name = if acn_ns == dom::NS_SVG { foreign::adjust_svg_tag(raw_name) } else { raw_name };
+                                let tid = dom::intern(doc, adj_name) as! u16;
+                                insert_el_ns(tid, acn_ns, attrs, scratch);
+                                if tok.flag { open_el.pop(); }
+                                return;
+                            }
+                        },
+                        EndTag => {
+                            let raw_name = html::ref_slice(input, scratch, tok.name);
+                            if raw_name == "script" && acn_ns == dom::NS_SVG && dom::interned_str(doc, doc.nodes[acn].tag) == "script" {
+                                open_el.pop();
+                                return;
+                            }
+                            var idx_i = open_el.len - 1;
+                            var matched = false;
+                            while idx_i >= 0 {
+                                let node_idx = open_el[idx_i];
+                                if idx_i != open_el.len - 1 && dom::node_ns(doc.nodes[node_idx]) == dom::NS_HTML {
+                                    break;
+                                }
+                                let nname = dom::interned_str(doc, doc.nodes[node_idx].tag);
+                                if foreign::eq_ascii_ci(nname, raw_name) {
+                                    while open_el.len > idx_i { open_el.pop(); }
+                                    matched = true;
+                                    break;
+                                }
+                                idx_i--;
+                            }
+                            if matched { return; }
+                            // Not matched in foreign stack -> fall through to HTML rules!
+                        },
+                        _ => { return; },
+                    }
+                }
+            }
+        }
+
         // Reprocess loop (bounded; avoids recursion)
         var force_in_head = false;
         var force_in_body = false;
         var force_in_table = false;
         var force_in_select = false;
-        defer { foster_parenting = false; }
 
         loop {
             let active_mode = if force_in_head {
@@ -1021,8 +1277,12 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                             continue;
                         },
                         Comment => {
-                            let cdata = if use_pi_buf { pi_buf } else { html::ref_slice(input, scratch, tok.name) };
+                            let cdata = html::ref_slice(input, scratch, tok.name);
                             insert_comment(cdata, true);
+                            return;
+                        },
+                        ProcessingInstruction => {
+                            insert_pi(html::ref_slice(input, scratch, tok.name), html::ref_slice(input, scratch, tok.public_id), true);
                             return;
                         },
                         Doctype => {
@@ -1031,8 +1291,7 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                             let has_sys = !html::ref_is_null(tok.system_id);
                             let pub_s = if has_pub { html::ref_slice(input, scratch, tok.public_id) } else { "" };
                             let sys_s = if has_sys { html::ref_slice(input, scratch, tok.system_id) } else { "" };
-                            let h = dom::create_doctype_full(doc, dname, pub_s, sys_s, has_pub, has_sys);
-                            let idx = dom::resolve(doc, h);
+                            let idx = dom::create_doctype_full_dense(doc, dname, pub_s, sys_s, has_pub, has_sys);
                             ensure_last_ch(idx);
                             fast_append(root_idx, idx);
                             if tok.flag || dname != "html" || has_pub || has_sys {
@@ -1053,8 +1312,12 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                     match cur_kind {
                         Doctype => { return; },
                         Comment => {
-                            let cdata = if use_pi_buf { pi_buf } else { html::ref_slice(input, scratch, tok.name) };
+                            let cdata = html::ref_slice(input, scratch, tok.name);
                             insert_comment(cdata, true);
+                            return;
+                        },
+                        ProcessingInstruction => {
+                            insert_pi(html::ref_slice(input, scratch, tok.name), html::ref_slice(input, scratch, tok.public_id), true);
                             return;
                         },
                         Character => {
@@ -1124,8 +1387,12 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                             continue;
                         },
                         Comment => {
-                            let cdata = if use_pi_buf { pi_buf } else { html::ref_slice(input, scratch, tok.name) };
+                            let cdata = html::ref_slice(input, scratch, tok.name);
                             insert_comment(cdata, false);
+                            return;
+                        },
+                        ProcessingInstruction => {
+                            insert_pi(html::ref_slice(input, scratch, tok.name), html::ref_slice(input, scratch, tok.public_id), false);
                             return;
                         },
                         Doctype => { return; },
@@ -1185,8 +1452,12 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                             continue;
                         },
                         Comment => {
-                            let cdata = if use_pi_buf { pi_buf } else { html::ref_slice(input, scratch, tok.name) };
+                            let cdata = html::ref_slice(input, scratch, tok.name);
                             insert_comment(cdata, false);
+                            return;
+                        },
+                        ProcessingInstruction => {
+                            insert_pi(html::ref_slice(input, scratch, tok.name), html::ref_slice(input, scratch, tok.public_id), false);
                             return;
                         },
                         Doctype => { return; },
@@ -1216,6 +1487,10 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                                 enter_raw_text(tid, attrs, scratch, ctrl, html::State.ScriptData);
                                 return;
                             }
+                            if tid == t.template {
+                                insert_template_el(attrs, scratch);
+                                return;
+                            }
                             if tid == t.head { return; }
                             open_el.pop();
                             mode = Mode.AfterHead;
@@ -1226,6 +1501,15 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                             if tid == t.head {
                                 open_el.pop();
                                 mode = Mode.AfterHead;
+                                return;
+                            }
+                            if tid == t.template {
+                                if !has_on_stack(t.template) { return; }
+                                generate_all_implied_end_tags();
+                                pop_until(t.template);
+                                clear_afe_to_marker();
+                                if template_modes.len > 0 { template_modes.pop(); }
+                                reset_insertion_mode();
                                 return;
                             }
                             if tid == t.body || tid == t.html || tid == t.br {
@@ -1327,8 +1611,12 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                             continue;
                         },
                         Comment => {
-                            let cdata = if use_pi_buf { pi_buf } else { html::ref_slice(input, scratch, tok.name) };
+                            let cdata = html::ref_slice(input, scratch, tok.name);
                             insert_comment(cdata, false);
+                            return;
+                        },
+                        ProcessingInstruction => {
+                            insert_pi(html::ref_slice(input, scratch, tok.name), html::ref_slice(input, scratch, tok.public_id), false);
                             return;
                         },
                         Doctype => { return; },
@@ -1391,12 +1679,16 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                 InBody => {
                     match cur_kind {
                         Character => {
-                            process_in_body_chars(cur_char_slice());
+                            process_in_body_chars_ref(cur_char_slice(), cur_char_is_source(), cur_char_src_start());
                             return;
                         },
                         Comment => {
-                            let cdata = if use_pi_buf { pi_buf } else { html::ref_slice(input, scratch, tok.name) };
+                            let cdata = html::ref_slice(input, scratch, tok.name);
                             insert_comment(cdata, false);
+                            return;
+                        },
+                        ProcessingInstruction => {
+                            insert_pi(html::ref_slice(input, scratch, tok.name), html::ref_slice(input, scratch, tok.public_id), false);
                             return;
                         },
                         Doctype => { return; },
@@ -1416,7 +1708,7 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                             }
                             if tid == t.base || tid == t.basefont || tid == t.bgsound || tid == t.link ||
                                tid == t.meta || tid == t.noframes || tid == t.script || tid == t.style ||
-                               tid == t.title {
+                               tid == t.template || tid == t.title {
                                 force_in_head = true;
                                 continue;
                             }
@@ -1669,6 +1961,18 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                                 insert_el(tid, attrs, scratch);
                                 return;
                             }
+                            if tid == t.math {
+                                reconstruct_afe();
+                                insert_el_ns(t.math, dom::NS_MATHML, attrs, scratch);
+                                if tok.flag { open_el.pop(); }
+                                return;
+                            }
+                            if tid == t.svg {
+                                reconstruct_afe();
+                                insert_el_ns(t.svg, dom::NS_SVG, attrs, scratch);
+                                if tok.flag { open_el.pop(); }
+                                return;
+                            }
                             if tid == t.caption || tid == t.col || tid == t.colgroup || tid == t.frame ||
                                tid == t.head || tid == t.tbody || tid == t.td || tid == t.tfoot ||
                                tid == t.th || tid == t.thead || tid == t.tr {
@@ -1680,6 +1984,10 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                         },
                         EndTag => {
                             let tid = dom::intern(doc, html::ref_slice(input, scratch, tok.name)) as! u16;
+                            if tid == t.template {
+                                force_in_head = true;
+                                continue;
+                            }
                             if tid == t.body {
                                 if !in_scope(t.body, SCOPE_DEFAULT) { return; }
                                 mode = Mode.AfterBody;
@@ -1766,7 +2074,7 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                 Text => {
                     match cur_kind {
                         Character => {
-                            insert_text_at_target(cur_char_slice());
+                            insert_text_ref(cur_char_slice(), cur_char_is_source(), cur_char_src_start());
                             return;
                         },
                         Eof => {
@@ -1798,8 +2106,12 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                             return;
                         },
                         Comment => {
-                            let cdata = if use_pi_buf { pi_buf } else { html::ref_slice(input, scratch, tok.name) };
+                            let cdata = html::ref_slice(input, scratch, tok.name);
                             insert_comment(cdata, false);
+                            return;
+                        },
+                        ProcessingInstruction => {
+                            insert_pi(html::ref_slice(input, scratch, tok.name), html::ref_slice(input, scratch, tok.public_id), false);
                             return;
                         },
                         Doctype => { return; },
@@ -1837,13 +2149,17 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                                 mode = Mode.InTableBody;
                                 continue;
                             }
+                            if tid == t.template {
+                                force_in_head = true;
+                                continue;
+                            }
                             if tid == t.table {
                                 if !in_scope(t.table, SCOPE_TABLE) { return; }
                                 pop_until(t.table);
                                 reset_insertion_mode();
                                 continue;
                             }
-                            if tid == t.style || tid == t.script {
+                            if tid == t.style || tid == t.script || tid == t.template {
                                 force_in_head = true;
                                 continue;
                             }
@@ -1870,6 +2186,10 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                         },
                         EndTag => {
                             let tid = dom::intern(doc, html::ref_slice(input, scratch, tok.name)) as! u16;
+                            if tid == t.template {
+                                force_in_head = true;
+                                continue;
+                            }
                             if tid == t.table {
                                 if !in_scope(t.table, SCOPE_TABLE) { return; }
                                 pop_until(t.table);
@@ -1987,8 +2307,12 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                             continue;
                         },
                         Comment => {
-                            let cdata = if use_pi_buf { pi_buf } else { html::ref_slice(input, scratch, tok.name) };
+                            let cdata = html::ref_slice(input, scratch, tok.name);
                             insert_comment(cdata, false);
+                            return;
+                        },
+                        ProcessingInstruction => {
+                            insert_pi(html::ref_slice(input, scratch, tok.name), html::ref_slice(input, scratch, tok.public_id), false);
                             return;
                         },
                         Doctype => { return; },
@@ -2001,6 +2325,7 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                                 open_el.pop();
                                 return;
                             }
+                            if tid == t.template { force_in_head = true; continue; }
                             if current_tag() != t.colgroup { return; }
                             open_el.pop();
                             mode = Mode.InTable;
@@ -2015,6 +2340,7 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                                 return;
                             }
                             if tid == t.col { return; }
+                            if tid == t.template { force_in_head = true; continue; }
                             if current_tag() != t.colgroup { return; }
                             open_el.pop();
                             mode = Mode.InTable;
@@ -2200,8 +2526,12 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                             return;
                         },
                         Comment => {
-                            let cdata = if use_pi_buf { pi_buf } else { html::ref_slice(input, scratch, tok.name) };
+                            let cdata = html::ref_slice(input, scratch, tok.name);
                             insert_comment(cdata, false);
+                            return;
+                        },
+                        ProcessingInstruction => {
+                            insert_pi(html::ref_slice(input, scratch, tok.name), html::ref_slice(input, scratch, tok.public_id), false);
                             return;
                         },
                         Doctype => { return; },
@@ -2239,8 +2569,14 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                                 reset_insertion_mode();
                                 continue;
                             }
-                            if tid == t.script { force_in_head = true; continue; }
-                            return;
+                            if tid == t.script || tid == t.template { force_in_head = true; continue; }
+                            if tid == t.caption || tid == t.table || tid == t.tbody || tid == t.tfoot ||
+                               tid == t.thead || tid == t.tr || tid == t.td || tid == t.th {
+                                return;
+                            }
+                            // New HTML5 customizable <select> content model: delegate other elements to InBody
+                            force_in_body = true;
+                            continue;
                         },
                         EndTag => {
                             let tid = dom::intern(doc, html::ref_slice(input, scratch, tok.name)) as! u16;
@@ -2261,7 +2597,14 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                                 reset_insertion_mode();
                                 return;
                             }
-                            return;
+                            if tid == t.template { force_in_head = true; continue; }
+                            if tid == t.caption || tid == t.table || tid == t.tbody || tid == t.tfoot ||
+                               tid == t.thead || tid == t.tr || tid == t.td || tid == t.th ||
+                               tid == t.body || tid == t.html {
+                                return;
+                            }
+                            force_in_body = true;
+                            continue;
                         },
                         _ => { return; },
                     }
@@ -2299,6 +2642,54 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                     }
                 },
 
+                InTemplate => {
+                    match cur_kind {
+                        Character => { force_in_body = true; continue; },
+                        Comment => { force_in_body = true; continue; },
+                        ProcessingInstruction => { force_in_body = true; continue; },
+                        Doctype => { force_in_body = true; continue; },
+                        StartTag => {
+                            let tid = dom::intern(doc, html::ref_slice(input, scratch, tok.name)) as! u16;
+                            if tid == t.base || tid == t.basefont || tid == t.bgsound || tid == t.link ||
+                               tid == t.meta || tid == t.noframes || tid == t.script || tid == t.style ||
+                               tid == t.template || tid == t.title {
+                                force_in_head = true;
+                                continue;
+                            }
+                            if template_modes.len > 0 { template_modes.pop(); }
+                            if tid == t.caption || tid == t.colgroup || tid == t.tbody || tid == t.tfoot || tid == t.thead {
+                                mode = Mode.InTable;
+                            } else if tid == t.col {
+                                mode = Mode.InColumnGroup;
+                            } else if tid == t.tr {
+                                mode = Mode.InTableBody;
+                            } else if tid == t.td || tid == t.th {
+                                mode = Mode.InRow;
+                            } else {
+                                mode = Mode.InBody;
+                            }
+                            template_modes.push(mode);
+                            continue;
+                        },
+                        EndTag => {
+                            let tid = dom::intern(doc, html::ref_slice(input, scratch, tok.name)) as! u16;
+                            if tid == t.template {
+                                force_in_head = true;
+                                continue;
+                            }
+                            return;
+                        },
+                        Eof => {
+                            if !has_on_stack(t.template) { return; }
+                            pop_until(t.template);
+                            clear_afe_to_marker();
+                            if template_modes.len > 0 { template_modes.pop(); }
+                            reset_insertion_mode();
+                            continue;
+                        },
+                    }
+                },
+
                 AfterBody => {
                     match cur_kind {
                         Character => {
@@ -2311,9 +2702,14 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                             continue;
                         },
                         Comment => {
-                            let cdata = if use_pi_buf { pi_buf } else { html::ref_slice(input, scratch, tok.name) };
-                            let h = dom::create_comment(doc, cdata);
-                            let idx = dom::resolve(doc, h);
+                            let cdata = html::ref_slice(input, scratch, tok.name);
+                            let idx = dom::create_comment_dense(doc, cdata);
+                            ensure_last_ch(idx);
+                            if open_el.len > 0 { fast_append(open_el[0], idx); } else { fast_append(root_idx, idx); }
+                            return;
+                        },
+                        ProcessingInstruction => {
+                            let idx = dom::create_pi_dense(doc, html::ref_slice(input, scratch, tok.name), html::ref_slice(input, scratch, tok.public_id));
                             ensure_last_ch(idx);
                             if open_el.len > 0 { fast_append(open_el[0], idx); } else { fast_append(root_idx, idx); }
                             return;
@@ -2352,8 +2748,12 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                             return;
                         },
                         Comment => {
-                            let cdata = if use_pi_buf { pi_buf } else { html::ref_slice(input, scratch, tok.name) };
+                            let cdata = html::ref_slice(input, scratch, tok.name);
                             insert_comment(cdata, false);
+                            return;
+                        },
+                        ProcessingInstruction => {
+                            insert_pi(html::ref_slice(input, scratch, tok.name), html::ref_slice(input, scratch, tok.public_id), false);
                             return;
                         },
                         Doctype => { return; },
@@ -2393,8 +2793,12 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                             return;
                         },
                         Comment => {
-                            let cdata = if use_pi_buf { pi_buf } else { html::ref_slice(input, scratch, tok.name) };
+                            let cdata = html::ref_slice(input, scratch, tok.name);
                             insert_comment(cdata, false);
+                            return;
+                        },
+                        ProcessingInstruction => {
+                            insert_pi(html::ref_slice(input, scratch, tok.name), html::ref_slice(input, scratch, tok.public_id), false);
                             return;
                         },
                         Doctype => { return; },
@@ -2417,8 +2821,12 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                 AfterAfterBody => {
                     match cur_kind {
                         Comment => {
-                            let cdata = if use_pi_buf { pi_buf } else { html::ref_slice(input, scratch, tok.name) };
+                            let cdata = html::ref_slice(input, scratch, tok.name);
                             insert_comment(cdata, true);
+                            return;
+                        },
+                        ProcessingInstruction => {
+                            insert_pi(html::ref_slice(input, scratch, tok.name), html::ref_slice(input, scratch, tok.public_id), true);
                             return;
                         },
                         Doctype => { force_in_body = true; continue; },
@@ -2444,8 +2852,12 @@ fn build_document(input: const u8[:], doc: dom::Document&) {
                 AfterAfterFrameset => {
                     match cur_kind {
                         Comment => {
-                            let cdata = if use_pi_buf { pi_buf } else { html::ref_slice(input, scratch, tok.name) };
+                            let cdata = html::ref_slice(input, scratch, tok.name);
                             insert_comment(cdata, true);
+                            return;
+                        },
+                        ProcessingInstruction => {
+                            insert_pi(html::ref_slice(input, scratch, tok.name), html::ref_slice(input, scratch, tok.public_id), true);
                             return;
                         },
                         Doctype => { force_in_body = true; continue; },
@@ -2529,9 +2941,8 @@ recursive fn format_tree_node(doc: dom::Document&, idx: u32, depth: i64, out: u8
 }
 
 fn format_tree(doc: dom::Document&, out: u8[>..]&) {
-    let root = dom::resolve(doc, doc.root_handle);
-    if root != dom::NONE {
-        format_tree_node(doc, root, 0, out);
+    if doc.root_dense != dom::NONE {
+        format_tree_node(doc, doc.root_dense, 0, out);
     }
 }
 
@@ -2557,8 +2968,7 @@ recursive fn extract_text_node(doc: dom::Document&, idx: u32, out: u8[>..]&) {
 }
 
 fn extract_text(doc: dom::Document&, out: u8[>..]&) {
-    let root = dom::resolve(doc, doc.root_handle);
-    if root != dom::NONE {
-        extract_text_node(doc, root, out);
+    if doc.root_dense != dom::NONE {
+        extract_text_node(doc, doc.root_dense, out);
     }
 }
