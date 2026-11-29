@@ -36,7 +36,7 @@ run_tests() {
         "$BUILD_DIR/run_dom_tests"
     fi
     if [ -x "$BUILD_DIR/run_tree_tests" ]; then
-        "$BUILD_DIR/run_tree_tests" "$ROOT/tests/html5lib-tests/tree-construction"
+        "$BUILD_DIR/run_tree_tests" "$ROOT/tests/wpt-tree-construction"
     fi
 }
 
