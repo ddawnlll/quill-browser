@@ -150,3 +150,39 @@ Tek geçişli akışlı tokenizer (`html::tokenize_stream` + `StreamControl&`) �
 | Tepe footprint / max RSS | 58,19 / 58,41 MiB | **61,03 / 61,30 MiB** |
 
 > +2,84 MiB fark, yalnızca `build_document` sırasında O(1) ekleme için tutulan geçici `last_ch: u32[740579]` (2,82 MiB) dizisinden gelir ve `build_document` dönüşünde tek pointer atamasıyla serbest kalır.
+
+---
+
+## 7. M1a.2 · WPT Göçü, Yabancı İçerik, `<template>`, Tembel Slot ve Sıfır-Kopya Metin
+
+### Test Kaynağı Farkı (`html5lib-tests 9329e64694` → `wpt 7171919f`)
+`html5lib-tests/tree-construction` WPT'ye (`web-platform-tests/wpt`, `html/syntax/parsing/resources/`) taşındı. Güncel WPT anlık görüntüsü (`tests/wpt-tree-construction/`, commit `7171919fcff069da8967607ec3729a326542a851`) ile eski snapshot arasındaki fark:
+- **57 → 62 `.dat` dosyası** (`1.792 → 1.973` toplam vaka, `+181` vaka)
+- Yeni dosyalar: `processing-instructions.dat` (124 vaka, `whatwg/html#12118`), `scripted_foster01.dat`, `scripted/` alt dizini düzleştirildi
+- Güncellenen 9 dosya: `adoption02.dat`, `comments01.dat`, `html5test-com.dat`, `plain-text-unsafe.dat`, `search-element.dat`, `template.dat`, `tests1.dat`, `tests19.dat`, `tests4.dat`
+
+### Doğruluk (Güncel WPT `html/syntax/parsing/resources`, 62 `.dat` dosyası)
+SVG/MathML yabancı içerik (`core/dom/foreign.goose`), `<template>` DocumentFragment (`KIND_FRAGMENT` + `Mode.InTemplate`), yeni `<select>` içerik modeli ve `KIND_PI` eklendi.
+
+| Kategori | Sayı |
+|---|---|
+| **Kapsam içi geçen** | **`1.656 / 1.753` (%94,47)** (`tests9`: 27/27, `tests10`: 54/54, `tests11`: 13/13, `tests12`: 2/2, `webkit02`: 38/44, `template`: 91/123, `processing-instructions`: 92/124) |
+| Kapsam içi kalan hata | `97` (`processing-instructions`: 32, `template`: 32, `tests19`: 7, `webkit02`: 6, diğer uç vakalar: 20) |
+| **Beklenen başarısızlık (`XFAIL`)** | **`220`** (`#script-on`: 14, `#document-fragment`: 206 — ikisi de M3 kapsamında) |
+| **Toplam** | **1.973** |
+
+### DOM Bellek Optimizasyonu (`html.spec.whatwg.org`, 15,29 MiB, 740.579 düğüm) — Önce vs Sonra
+Tembel slot tahsisi (`slot_id = NONE`, ilk `handle_of_dense` çağrısında ayrılır) ve sıfır-kopya metin aralığı (`Node.flags` bit 0 = `FLAG_TEXT_IN_INPUT` → `doc.source_buf` dilimi; 381.316 sıfır-kopya / 17.921 kopyalanmış metin düğümü = **%95,51 sıfır-kopya**). `sizeof(Node) == 32` korundu.
+
+| Bileşen | M1a (önce) | M1a.2 (sonra) | Fark |
+|---|---|---|---|
+| Girdi tamponu (`source_buf`) | 15,29 MiB (16.031.263 B) | 15,29 MiB (16.031.263 B) | 0 |
+| Düğümler (`nodes[]`, 740.579 × 32 B) | 22,60 MiB (23.698.528 B) | 22,60 MiB (23.698.528 B) | 0 |
+| Tutamaç tablosu (`slots[]`) | 5,65 MiB (5.924.632 B) | **0 B** | **-5,65 MiB** |
+| Metin tamponu (`text_buf`) | 10,15 MiB (10.637.978 B) | **5,68 MiB (5.950.854 B)** | **-4,47 MiB** |
+| Öznitelikler (`attrs[]`, 260.925 × 12 B) | 2,99 MiB (3.131.100 B) | 2,99 MiB (3.131.100 B) | 0 |
+| String havuzu | 5,4 KiB (5.549 B) | 6,5 KiB (6.674 B) | +1,1 KiB |
+| **Toplam DOM yapısı (`memory_bytes`)** | **41,39 MiB (58,60 B/düğüm)** | **31,27 MiB (44,27 B/düğüm)** | **-10,12 MiB (-%24,5)** |
+| **DOM + girdi (düğüm başına)** | 80,25 B/düğüm | **65,92 B/düğüm** | **-14,33 B/düğüm** |
+| **Tepe footprint / max RSS** | **61,03 / 61,30 MiB** | **50,89 / 51,16 MiB** | **-10,14 MiB (-%16,6)** |
+| Kurulum süresi / throughput | 99,2 ms / 154,1 MiB/s | **103,3 ms / 148,0 MiB/s** | +4,1 ms |
