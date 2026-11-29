@@ -11,7 +11,7 @@
 ### Kod Boyutu
 | Dosya | Satır sayısı (`wc -l`) | İçerik |
 |---|---|---|
-| `core/html/html.goose` | 2.078 | WHATWG HTML5 durum makinesi (tüm durumlar + PI + karakter referans mantığı) |
+| `core/html/html.goose` | 2.296 (M0: 2.078) | WHATWG HTML5 akış halinde sıfır-kopya durum makinesi (tüm durumlar + PI + karakter referansları) |
 | `core/html/entities.goose` | 579 | 2.231 isimlendirilmiş karakter referansı (sıralı statik tablo + ikili arama) |
 
 ### Doğruluk (`html5lib-tests/tokenizer/`)
@@ -19,18 +19,18 @@
 - **ProcessingInstruction (28 vaka):** `html5lib/html5lib-tests` PR #199 (commit `c777c408b6`, 2026-09-29) ile eklendi; **WHATWG HTML standardında** kabul edilmiş `whatwg/html#12118` (*"Parse XML-style `<?target data?>` processing instructions"*, merge: 2026-06-25) değişikliğine dayanır. Standartta olduğu için XFAIL yerine doğrudan uygulandı.
 - **Sonuç:** **`7046 / 7046` (%100,0)** standart `tests` vakası geçiyor (`xmlViolation.test`'teki 4 XML Infoset vakası ayrı tutulur).
 
-### Büyük Dosya Performansı (`html.spec.whatwg.org`, tek sayfa)
-| Metrik | Değer |
-|---|---|
-| Girdi boyutu | 16.031.263 bayt (15,29 MiB) |
-| Üretilen token | 1.077.685 |
-| Üretilen öznitelik | 260.925 |
-| Metin tamponu | 13.231.818 bayt (12,62 MiB) |
-| Süre (en iyi / 5 koşu ort.) | 71,2 ms / 78,2 ms |
-| **Throughput (en iyi / ort.)** | **214,8 MiB/s** / **195,5 MiB/s** |
-| **Tepe bellek (max RSS / footprint)** | **68,50 MiB** (71.827.456 B) / **68,25 MiB** (71.565.936 B) |
+### Büyük Dosya Performansı (`html.spec.whatwg.org`, 16.031.263 B / 15,29 MiB) — Önce vs Sonra (M0 → M0.5)
 
-> Not: Tepe bellek; 15,3 MiB ham girdiyi, 1,08M tamponlanmış token'ı, 261K özniteliği ve 12,6 MiB metin tamponunu aynı anda bellekte tutar (akışsız tek geçişli benchmark).
+| Metrik | M0 (tamponlu) | M0.5 (akış + sıfır-kopya) | Fark |
+|---|---|---|---|
+| **Tokenizer throughput (en iyi / ort.)** | 214,8 / 195,5 MiB/s | **497,2 / 436,7 MiB/s** | **2,31× hızlı** |
+| **Tokenizer süre (en iyi)** | 71,2 ms | **30,7 ms** | -%56,8 |
+| **Tokenizer tepe RSS / footprint** | 68,50 / 68,25 MiB | **16,89 / 16,52 MiB** | **4,05× az bellek** |
+| **Sıfır-kopya oranı (metin + öznitelik)** | %0 (tümü kopyalı) | **%98,49** (1.326.042 sıfır-kopya / 20.297 kopya) | İ1 doğrulandı |
+| **Tam hat (HTML → DOM) süresi** | 1.286,8 ms | **47,9 ms** (319,0 MiB/s) | **26,8× hızlı** |
+| **Tam hat (HTML → DOM) tepe RSS / footprint** | 110,44 / 110,30 MiB | **58,41 / 58,19 MiB** | **1,89× az bellek** |
+
+> Teorik alt sınır (`girdi 15,29 MiB + DOM 41,39 MiB = 56,68 MiB`) ile ölçülen tepe footprint (`58,19 MiB`) arasındaki fark yalnızca **1,51 MiB (%2,6)** düzeyindedir. Tam hat hızlanmasının büyük bölümü akış + `builder.goose`'ta O(1) `stack_last_child` izlemesinden gelir (`sizeof(Node)` 32 baytta kaldı).
 
 ---
 
@@ -82,3 +82,34 @@ Discord benzeri senaryo: 500 canlı mesajlık kayan pencere (mesaj başına 7 d�
 | **Kuşaklı tutamaç dolaylama bedeli (10M erişim)** | Doğrudan: `0,381 ns/op`, Tutamaç: `0,763 ns/op` (**`+0,382 ns/op`**) |
 
 > **E2 Yorumu:** Bitişik DOM + boş liste + sıkıştırma (`nodes`, `attrs`, `text_buf` birlikte paketlenir), uzun süreli churn altında belleği tamamen sabit (`O(canlı)`) tutuyor. Sıkıştırma 62 mikrosaniyenin altında kalıyor ve kuşaklı tutamacın dolaylama bedeli erişim başına `0,38 ns` (~1 saat çevrimi) ile ölçülebilir ama pratikte ihmal edilebilir düzeyde (§14 Açık Soru #4).
+
+### E2 v2 · Gerçekçi Yük (21K–49K canlı düğüm, rastgele silme, düzenleme, RSS)
+Senaryo ([e2_v2_dom_churn.goose](file:///Users/hootie/src/quill/bench/e2-dom-churn/e2_v2_dom_churn.goose), ham CSV: [results_v2.csv](file:///Users/hootie/src/quill/bench/e2-dom-churn/results_v2.csv)): 28.000 canlı düğümle başlar, her 4.000 adımda 49.000 düğüme çıkar ve **rastgele konumlardan** silerek 21.000 düğüme iner; 6.666 metin düzenleme (`set_text`), 4.000 öznitelik değişikliği (`set_attr`), ~%10 rastgele düğümde dış tutamaç (11.618 toplam: 847 canlı + 10.771 ölü).
+
+| Metrik | Ölçülen değer |
+|---|---|
+| Toplam süre (20.000 adım, 39.000 mesaj) | 1.196,0 ms |
+| Dış tutamaç doğrulaması (her sıkıştırma sonrası) | **847/847 canlı doğru, 10.771/10.771 ölü reddedildi** |
+| Sıkıştırma süresi (5 sıkıştırma, 49K → 21K düğüm) | **ort. 197,60 µs · maks. 236,00 µs** |
+| Kullanılan DOM belleği (sıkıştırma öncesi → sonrası) | 3.522.275 B → **1.550.193 B** (-%56,0) |
+| Yüksek su işareti (HWM kapasite: `dom` / `nodes`) | 3.627.477 B / 1.568.064 B (sabit kalır) |
+| **Canlı OS RSS (sıkıştırma öncesi → sonrası)** | **6.291.456 B → 6.291.456 B (`delta = 0 B`)** |
+| **Rastgele erişimli tutamaç bedeli (21K düğüm, 10M okuma)** | Doğrudan: `0,499 ns/op`, Tutamaç: `1,264 ns/op` (**`+0,765 ns/op`**) |
+
+> **Önemli bulgu (kapasite ve RSS):** Goose'un sanal bellek veri stack'lerinde `resize()`/`clear()` yalnızca stack işaretçisini geri çeker; fiziksel sayfalar işletim sistemine kendiliğinden iade **edilmez** (`rss_bytes` sıkıştırma sonrası 0 bayt düşüyor). Ayrıca `slots[]` (49.002 giriş = 392 KiB) kararlı `slot_id` sözleşmesi gereği tepe canlı düğüm sayısında kalır. Fiziksel sayfaları OS'e geri vermek için Goose stdlib'indeki `os::trim_memory()` (`madvise(MADV_DONTNEED)`) çağrısı gerekir (onay sonrası politika eklenecek).
+
+---
+
+## 5. Deney E1 · Chromium Temel Çizgisi (`bench/e1-chromium/`)
+
+Script: [run_e1.py](file:///Users/hootie/src/quill/bench/e1-chromium/run_e1.py) · Kılavuz: [README.md](file:///Users/hootie/src/quill/bench/e1-chromium/README.md) · CSV: [results_static10.csv](file:///Users/hootie/src/quill/bench/e1-chromium/results_static10.csv).
+
+### Giriş Gerektirmeyen Alt Senaryo (`static10`: 10 kamusal/statik sayfa, Google Chrome)
+
+| Profil | Toplam RSS | Süreç | Renderer | Browser | GPU | Renderers |
+|---|---|---|---|---|---|---|
+| **`default`** (varsayılan) | **2.117,54 MiB** | 19,0 | 15,0 | 236,8 MiB | 99,3 MiB | 1.664,5 MiB |
+| **`policy`** (JIT kapalı + limit=2 + SI kapalı + tracker engel) | **1.204,41 MiB** | 10,0 | 6,0 | 227,3 MiB | 97,1 MiB | 764,2 MiB |
+| **Fark** | **-913,13 MiB (-%43,1)** | -9,0 | -9,0 | -9,5 MiB | -2,2 MiB | -900,3 MiB |
+
+> **Not:** `policy` profilinde renderer sayısı 15'ten 6'ya düştü ama 2'ye inmedi; bu, monograf §11'deki *"bayraklar tek başına bütün izolasyonu kapatmayabilir, `chrome://process-internals`'tan doğrulanmalı"* notunu doğruluyor. Tam Discord + YouTube + 10 sekme senaryosu `run_e1.py --scenario full` ile etkileşimli çalıştırılmaya hazır.
