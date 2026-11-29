@@ -45,7 +45,8 @@ fn collect_tokens(
     attrs: RecAttr[>..]&,
     text: u8[>..]&
 ) {
-    html::tokenize_stream(input, st, last_start, false) { tok, cur_attrs, scratch =>
+    var ctrl = html::StreamControl { state: st, allow_cdata: false };
+    html::tokenize_stream(input, ctrl, last_start) { tok, cur_attrs, scratch =>
         match tok.kind {
             Character => {
                 let s = html::ref_slice(input, scratch, tok.name);

@@ -63,6 +63,11 @@ struct StreamToken {
     flag: bool, // StartTag: self_closing; Doctype: force_quirks
 }
 
+struct StreamControl {
+    state: State,
+    allow_cdata: bool,
+}
+
 enum State {
     Data,
     RCDATA,
@@ -258,11 +263,11 @@ fn match_ascii_ci(input: const u8[:], pos: i64, pat_upper: const u8[:]) -> bool 
 
 fn tokenize_stream<F>(
     input: const u8[:],
-    initial_state: State,
-    initial_last_start_tag: const u8[:],
-    allow_cdata: bool
+    ctrl: StreamControl&,
+    initial_last_start_tag: const u8[:]
 ) {
-    var state = initial_state;
+    var state = ctrl.state;
+    var allow_cd = ctrl.allow_cdata;
     var pos: i64 = 0;
 
     var last_start_tag: u8[>..] = [];
@@ -308,7 +313,11 @@ fn tokenize_stream<F>(
     var cur_dt_field_start: i64 = 0;
 
     fn emit_token(tok: StreamToken) {
+        ctrl.state = state;
+        ctrl.allow_cdata = allow_cd;
         F(tok, cur_attrs, scratch);
+        state = ctrl.state;
+        allow_cd = ctrl.allow_cdata;
         cur_attrs.clear();
         scratch.clear();
     }
@@ -1644,7 +1653,7 @@ fn tokenize_stream<F>(
                 } else if match_ascii_ci(input, pos, "DOCTYPE") {
                     pos += 7;
                     state = State.DOCTYPE;
-                } else if allow_cdata && match_ascii_exact(input, pos, "[CDATA[") {
+                } else if allow_cd && match_ascii_exact(input, pos, "[CDATA[") {
                     pos += 7;
                     state = State.CDATASection;
                 } else {

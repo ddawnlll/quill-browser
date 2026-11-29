@@ -257,6 +257,139 @@ fn create_doctype(doc: Document&, name: const u8[:]) -> Handle {
     return create_node(doc, KIND_DOCTYPE, 0, start, name.len as! u32);
 }
 
+fn create_doctype_full(doc: Document&, name: const u8[:], pub_id: const u8[:], sys_id: const u8[:], has_pub: bool, has_sys: bool) -> Handle {
+    let start = doc.text_buf.len as! u32;
+    doc.text_buf.append(name);
+    if (has_pub && pub_id.len > 0) || (has_sys && sys_id.len > 0) {
+        doc.text_buf.append(" \"");
+        if has_pub { doc.text_buf.append(pub_id); }
+        doc.text_buf.append("\" \"");
+        if has_sys { doc.text_buf.append(sys_id); }
+        doc.text_buf.push('"');
+    }
+    let len = (doc.text_buf.len as! u32) - start;
+    return create_node(doc, KIND_DOCTYPE, 0, start, len);
+}
+
+fn add_attr_if_missing(doc: Document&, idx: u32, name: const u8[:], value: const u8[:]) {
+    if idx == NONE || doc.nodes[idx].kind != KIND_ELEMENT { return; }
+    let nid = intern(doc, name);
+    let astart: i64 = doc.nodes[idx].data;
+    let alen: i64 = doc.nodes[idx].aux;
+    for k in alen {
+        if doc.attrs[astart + k].name_id == nid { return; }
+    }
+    let vs = doc.text_buf.len as! u32;
+    doc.text_buf.append(value);
+    let new_start = doc.attrs.len as! u32;
+    for k in alen { doc.attrs.push(doc.attrs[astart + k]); }
+    doc.attrs.push(DomAttr { name_id: nid, val_start: vs, val_len: value.len as! u32 });
+    doc.nodes[idx].data = new_start;
+    doc.nodes[idx].aux = (alen + 1) as! u32;
+}
+
+fn clone_element(doc: Document&, src_idx: u32) -> u32 {
+    let tid = doc.nodes[src_idx].tag;
+    let h = create_node(doc, KIND_ELEMENT, tid, 0, 0);
+    let dst = resolve(doc, h);
+    let astart: i64 = doc.nodes[src_idx].data;
+    let alen: i64 = doc.nodes[src_idx].aux;
+    if alen > 0 {
+        let new_start = doc.attrs.len as! u32;
+        for k in alen {
+            let a = doc.attrs[astart + k];
+            let old_vs: i64 = a.val_start;
+            let new_vs = doc.text_buf.len as! u32;
+            doc.text_buf.append(doc.text_buf[old_vs..old_vs + a.val_len]);
+            doc.attrs.push(DomAttr { name_id: a.name_id, val_start: new_vs, val_len: a.val_len });
+        }
+        doc.nodes[dst].data = new_start;
+        doc.nodes[dst].aux = alen as! u32;
+    }
+    return dst;
+}
+
+fn unlink_dense(doc: Document&, idx: u32) {
+    let p = doc.nodes[idx].parent;
+    if p == NONE { return; }
+    var cur = doc.nodes[p].first_child;
+    if cur == idx {
+        doc.nodes[p].first_child = doc.nodes[idx].next_sibling;
+    } else {
+        while cur != NONE {
+            let nxt = doc.nodes[cur].next_sibling;
+            if nxt == idx {
+                doc.nodes[cur].next_sibling = doc.nodes[idx].next_sibling;
+                break;
+            }
+            cur = nxt;
+        }
+    }
+    doc.nodes[idx].parent = NONE;
+    doc.nodes[idx].next_sibling = NONE;
+}
+
+fn append_child_dense(doc: Document&, parent_idx: u32, child_idx: u32) {
+    if doc.nodes[child_idx].parent != NONE { unlink_dense(doc, child_idx); }
+    doc.nodes[child_idx].parent = parent_idx;
+    doc.nodes[child_idx].next_sibling = NONE;
+    let first = doc.nodes[parent_idx].first_child;
+    if first == NONE {
+        doc.nodes[parent_idx].first_child = child_idx;
+    } else {
+        var cur = first;
+        while doc.nodes[cur].next_sibling != NONE {
+            cur = doc.nodes[cur].next_sibling;
+        }
+        doc.nodes[cur].next_sibling = child_idx;
+    }
+}
+
+fn insert_before_dense(doc: Document&, parent_idx: u32, child_idx: u32, ref_idx: u32) {
+    if ref_idx == NONE {
+        append_child_dense(doc, parent_idx, child_idx);
+        return;
+    }
+    if doc.nodes[child_idx].parent != NONE { unlink_dense(doc, child_idx); }
+    doc.nodes[child_idx].parent = parent_idx;
+    let first = doc.nodes[parent_idx].first_child;
+    if first == ref_idx {
+        doc.nodes[child_idx].next_sibling = first;
+        doc.nodes[parent_idx].first_child = child_idx;
+        return;
+    }
+    var cur = first;
+    while cur != NONE && doc.nodes[cur].next_sibling != ref_idx {
+        cur = doc.nodes[cur].next_sibling;
+    }
+    if cur != NONE {
+        doc.nodes[child_idx].next_sibling = ref_idx;
+        doc.nodes[cur].next_sibling = child_idx;
+    } else {
+        append_child_dense(doc, parent_idx, child_idx);
+    }
+}
+
+fn last_child_dense(doc: Document&, parent_idx: u32) -> u32 {
+    var cur = doc.nodes[parent_idx].first_child;
+    if cur == NONE { return NONE; }
+    while doc.nodes[cur].next_sibling != NONE {
+        cur = doc.nodes[cur].next_sibling;
+    }
+    return cur;
+}
+
+fn prev_sibling_dense(doc: Document&, idx: u32) -> u32 {
+    let p = doc.nodes[idx].parent;
+    if p == NONE { return NONE; }
+    var cur = doc.nodes[p].first_child;
+    if cur == idx { return NONE; }
+    while cur != NONE && doc.nodes[cur].next_sibling != idx {
+        cur = doc.nodes[cur].next_sibling;
+    }
+    return cur;
+}
+
 fn set_element_attrs(doc: Document&, h: Handle, attr_start: u32, attr_len: u32) {
     let idx = resolve(doc, h);
     if idx == NONE { return; }
