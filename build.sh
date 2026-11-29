@@ -20,6 +20,9 @@ build_all() {
     if [ -f "$ROOT/tests/run_tree_tests.goose" ]; then
         goose build -o "$BUILD_DIR/run_tree_tests" "$ROOT/tests/run_tree_tests.goose"
     fi
+    if [ -f "$ROOT/tests/run_css_tests.goose" ]; then
+        goose build -o "$BUILD_DIR/run_css_tests" "$ROOT/tests/run_css_tests.goose"
+    fi
     if [ -f "$ROOT/bench/e2-dom-churn/e2_dom_churn.goose" ]; then
         goose build -o "$BUILD_DIR/e2_dom_churn" "$ROOT/bench/e2-dom-churn/e2_dom_churn.goose"
     fi
@@ -37,6 +40,9 @@ run_tests() {
     fi
     if [ -x "$BUILD_DIR/run_tree_tests" ]; then
         "$BUILD_DIR/run_tree_tests" "$ROOT/tests/wpt-tree-construction"
+    fi
+    if [ -x "$BUILD_DIR/run_css_tests" ]; then
+        "$BUILD_DIR/run_css_tests" "$ROOT/tests/css-parsing-tests"
     fi
 }
 
