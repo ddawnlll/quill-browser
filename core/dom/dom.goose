@@ -4,6 +4,7 @@
 namespace dom;
 
 import std;
+import os;
 
 let NONE: u32 = 0xFFFFFFFF;
 
@@ -57,9 +58,10 @@ root struct Document {
     nodes: Node[>..<] = [],
     free_dense: u32[>..<] = [],
 
-    // Generational handle indirection table
-    slots: SlotEntry[>..] = [],
+    // Generational handle indirection table (tail-shrinkable on compaction)
+    slots: SlotEntry[>..<] = [],
     free_slots: u32[>..<] = [],
+    min_new_generation: u32 = 1,
 
     // Element attributes & text content pools (repacked on compaction)
     attrs: DomAttr[>..<] = [],
@@ -71,6 +73,7 @@ root struct Document {
     str_buckets: u32[>..<] = [],
 
     live_count: u32 = 0,
+    peak_used_bytes: i64 = 0,
     root_handle: Handle = Handle { slot_id: 0, generation: 0 },
 }
 
@@ -105,6 +108,8 @@ fn init(doc: Document&) {
     doc.str_spans.clear();
     doc.str_buckets.clear();
     doc.live_count = 0;
+    doc.min_new_generation = 1;
+    doc.peak_used_bytes = 0;
 
     // Reserve intern ID 0 for empty string ""
     doc.str_spans.push(StrSpan { start: 0, len: 0, hash: 0 });
@@ -190,7 +195,7 @@ fn create_node(doc: Document&, kind: u8, tag: u16, data: u32, aux: u32) -> Handl
         sid = doc.free_slots.pop();
     } else {
         sid = doc.slots.len as! u32;
-        doc.slots.push(SlotEntry { generation: 1, dense_index: NONE });
+        doc.slots.push(SlotEntry { generation: doc.min_new_generation, dense_index: NONE });
     }
 
     var dense: u32 = 0;
@@ -392,11 +397,15 @@ fn hole_ratio(doc: Document&) -> f64 {
     return (dead as f64) / doc.nodes.len;
 }
 
-// Packs live nodes, attrs, and text_buf densely.
+// Packs live nodes, attrs, and text_buf densely, and trims trailing dead slots.
 // Updates internal indices and slot_to_dense[] in place; external Handles stay valid.
-fn compact(doc: Document&) {
+// Calls os::trim_memory() if freed bytes exceed max(256 KiB, 25% of peak_used_bytes).
+fn compact(doc: Document&) -> bool {
+    let before_bytes = memory_bytes(doc);
+    if before_bytes > doc.peak_used_bytes { doc.peak_used_bytes = before_bytes; }
+
     let old_len = doc.nodes.len;
-    if old_len == 0 || doc.live_count == (old_len as! u32) { return; }
+    if old_len == 0 || doc.live_count == (old_len as! u32) { return false; }
 
     var old_to_new: u32[>..] = [];
     old_to_new.resize(old_len, NONE);
@@ -459,6 +468,39 @@ fn compact(doc: Document&) {
 
     doc.text_buf.clear();
     doc.text_buf.append(new_text);
+
+    // Trim trailing dead slots while preserving ABA safety via min_new_generation
+    var new_slots_len = doc.slots.len;
+    while new_slots_len > 0 && doc.slots[new_slots_len - 1].dense_index == NONE {
+        let g = doc.slots[new_slots_len - 1].generation;
+        if g >= doc.min_new_generation { doc.min_new_generation = g + 1; }
+        new_slots_len--;
+    }
+    if new_slots_len < doc.slots.len {
+        doc.slots.resize(new_slots_len, SlotEntry { generation: 0, dense_index: NONE });
+        doc.free_slots.clear();
+        for i in new_slots_len {
+            if doc.slots[i].dense_index == NONE {
+                doc.free_slots.push(i as! u32);
+            }
+        }
+    }
+
+    let after_bytes = memory_bytes(doc);
+    let freed = before_bytes - after_bytes;
+    let quarter_peak = doc.peak_used_bytes / 4;
+    let threshold = if quarter_peak > 262144 { quarter_peak } else { 262144 };
+    if freed > threshold {
+        trim_memory();
+        return true;
+    }
+    return false;
+}
+
+// Called when a tab transitions to Frozen ("Donmuş"): compacts and ALWAYS trims OS pages.
+fn on_tab_frozen(doc: Document&) {
+    compact(doc);
+    trim_memory();
 }
 
 // Total active bytes held by the Document's contiguous arrays.

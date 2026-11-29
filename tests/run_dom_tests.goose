@@ -128,10 +128,67 @@ fn test_simplified_tree_builder() {
     print("test_simplified_tree_builder: PASS (live_nodes=", doc.live_count, ", mem=", dom::memory_bytes(doc), " B)");
 }
 
+fn test_trim_memory_and_tail_slot_aba() {
+    var doc = dom::Document {};
+    dom::init(doc);
+
+    // Create live anchor nodes that must survive trim_memory untouched
+    let anchor = dom::create_element(doc, "article");
+    let anchor_txt = dom::create_text(doc, "must-survive-trim-intact");
+    assert(dom::set_attr(doc, anchor, "data-key", "alive-42"));
+    dom::append_child(doc, doc.root_handle, anchor);
+    dom::append_child(doc, anchor, anchor_txt);
+
+    // Allocate a large temporary subtree (> 512 KiB) so compact() triggers os::trim_memory()
+    let big = dom::create_element(doc, "div");
+    dom::append_child(doc, doc.root_handle, big);
+    var last_tail = big;
+    for i in 12000 {
+        let item = dom::create_element(doc, "p");
+        let txt = dom::create_text(doc, "temporary payload padding bytes to exceed 256 KiB threshold");
+        dom::append_child(doc, item, txt);
+        dom::append_child(doc, big, item);
+        last_tail = txt;
+    }
+    let peak_slots = doc.slots.len;
+    assert(peak_slots > 24000);
+
+    // Delete the big subtree and compact -> must trim trailing slots AND call os::trim_memory()
+    assert(dom::remove_subtree(doc, big));
+    let trimmed = dom::compact(doc);
+    assert(trimmed);
+    assert(doc.slots.len < peak_slots);
+    assert(doc.slots.len == 3); // root + anchor + anchor_txt
+
+    // Verify live data is 100% intact after os::trim_memory()
+    let aidx = dom::resolve(doc, anchor);
+    let tidx = dom::resolve(doc, anchor_txt);
+    assert(aidx != dom::NONE && tidx != dom::NONE);
+    assert(dom::interned_str(doc, doc.nodes[aidx].tag) == "article");
+    assert(dom::node_text(doc, tidx) == "must-survive-trim-intact");
+    assert(dom::attr_value(doc, doc.attrs[doc.nodes[aidx].data]) == "alive-42");
+
+    // Re-grow slots[] past last_tail.slot_id and verify old stale handle is STILL rejected (ABA-safe!)
+    for i in 12005 {
+        let n = dom::create_element(doc, "span");
+        let t = dom::create_text(doc, "x");
+        dom::append_child(doc, anchor, n);
+        dom::append_child(doc, n, t);
+    }
+    assert(!dom::is_valid(doc, last_tail));
+
+    // on_tab_frozen always compacts & trims safely while keeping live data intact
+    dom::on_tab_frozen(doc);
+    assert(dom::is_valid(doc, anchor));
+    assert(dom::node_text(doc, dom::resolve(doc, anchor_txt)) == "must-survive-trim-intact");
+    print("test_trim_memory_and_tail_slot_aba: PASS (slots trimmed ", peak_slots, " -> 3)");
+}
+
 fn main() {
     test_node_sizeof();
     test_string_interning();
     test_generational_handles_and_compaction();
+    test_trim_memory_and_tail_slot_aba();
     test_simplified_tree_builder();
     print("ALL DOM TESTS PASSED");
 }
