@@ -266,6 +266,42 @@ fn push_attr(doc: Document&, name: const u8[:], value: const u8[:]) {
     doc.attrs.push(DomAttr { name_id: nid, val_start: vs, val_len: value.len as! u32 });
 }
 
+fn set_text(doc: Document&, h: Handle, content: const u8[:]) -> bool {
+    let idx = resolve(doc, h);
+    if idx == NONE { return false; }
+    let start = doc.text_buf.len as! u32;
+    doc.text_buf.append(content);
+    doc.nodes[idx].data = start;
+    doc.nodes[idx].aux = content.len as! u32;
+    return true;
+}
+
+fn set_attr(doc: Document&, h: Handle, name: const u8[:], value: const u8[:]) -> bool {
+    let idx = resolve(doc, h);
+    if idx == NONE || doc.nodes[idx].kind != KIND_ELEMENT { return false; }
+    let nid = intern(doc, name);
+    let vs = doc.text_buf.len as! u32;
+    doc.text_buf.append(value);
+    let astart: i64 = doc.nodes[idx].data;
+    let alen: i64 = doc.nodes[idx].aux;
+    for k in alen {
+        if doc.attrs[astart + k].name_id == nid {
+            doc.attrs[astart + k].val_start = vs;
+            doc.attrs[astart + k].val_len = value.len as! u32;
+            return true;
+        }
+    }
+    // Attribute not present yet: append existing attrs + new attr at end of attrs[]
+    let new_start = doc.attrs.len as! u32;
+    for k in alen {
+        doc.attrs.push(doc.attrs[astart + k]);
+    }
+    doc.attrs.push(DomAttr { name_id: nid, val_start: vs, val_len: value.len as! u32 });
+    doc.nodes[idx].data = new_start;
+    doc.nodes[idx].aux = (alen + 1) as! u32;
+    return true;
+}
+
 fn node_text(doc: Document&, dense_idx: u32) -> const u8[:] {
     let n = doc.nodes[dense_idx];
     let a: i64 = n.data;

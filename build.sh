@@ -20,6 +20,9 @@ build_all() {
     if [ -f "$ROOT/bench/e2-dom-churn/e2_dom_churn.goose" ]; then
         goose build -o "$BUILD_DIR/e2_dom_churn" "$ROOT/bench/e2-dom-churn/e2_dom_churn.goose"
     fi
+    if [ -f "$ROOT/bench/e2-dom-churn/e2_v2_dom_churn.goose" ]; then
+        goose build -o "$BUILD_DIR/e2_v2_dom_churn" "$ROOT/bench/e2-dom-churn/e2_v2_dom_churn.goose"
+    fi
 }
 
 run_tests() {
