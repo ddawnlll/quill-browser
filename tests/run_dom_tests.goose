@@ -101,6 +101,17 @@ fn test_generational_handles_and_compaction() {
     assert(!dom::is_valid(doc, p1));
     assert(!dom::is_valid(doc, t1));
 
+    // Text edit & attribute mutation
+    assert(dom::set_text(doc, t2, "edited-second"));
+    assert(dom::node_text(doc, dom::resolve(doc, t2)) == "edited-second");
+    assert(dom::set_attr(doc, div2, "data-state", "ok"));
+    assert(dom::set_attr(doc, div2, "data-state", "updated"));
+    let d2_idx = dom::resolve(doc, div2);
+    assert(doc.nodes[d2_idx].aux == 1);
+    let a0 = doc.attrs[doc.nodes[d2_idx].data];
+    assert(dom::interned_str(doc, a0.name_id) == "data-state");
+    assert(dom::attr_value(doc, a0) == "updated");
+
     print("test_generational_handles_and_compaction: PASS");
 }
 
