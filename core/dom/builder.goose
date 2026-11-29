@@ -586,6 +586,15 @@ fn build_from_source(doc: dom::Document&) {
         return idx;
     }
 
+    fn handle_eof_in_template() -> bool {
+        if template_modes.len == 0 || !has_on_stack(t.template) { return false; }
+        pop_until(t.template);
+        clear_afe_to_marker();
+        template_modes.pop();
+        reset_insertion_mode();
+        return true;
+    }
+
     fn insert_template_el(attrs: html::StreamAttr[:], scratch: const u8[:]) {
         let idx = insert_el(t.template, attrs, scratch);
         let frag = dom::create_node_dense(doc, dom::KIND_FRAGMENT, 0, 0, 0, 0);
@@ -832,9 +841,11 @@ fn build_from_source(doc: dom::Document&) {
                 last_node = new_el;
             }
 
-            // Insert last_node into common_ancestor (with foster parenting if needed)
+            // Insert last_node into common_ancestor (with foster parenting or <template> fragment if needed)
             if foster_parenting && is_table_foster_parent(t, doc.nodes[common_ancestor].tag) {
                 insert_node_at_target(last_node);
+            } else if dom::node_ns(doc.nodes[common_ancestor]) == dom::NS_HTML && doc.nodes[common_ancestor].tag == t.template {
+                fast_append(doc.nodes[common_ancestor].first_child, last_node);
             } else {
                 fast_append(common_ancestor, last_node);
             }
@@ -1636,16 +1647,17 @@ fn build_from_source(doc: dom::Document&) {
                             }
                             if tid == t.base || tid == t.basefont || tid == t.bgsound || tid == t.link ||
                                tid == t.meta || tid == t.noframes || tid == t.script || tid == t.style ||
-                               tid == t.title {
+                               tid == t.template || tid == t.title {
                                 if head_el != dom::NONE {
                                     open_el.push(head_el);
-                                    // Process in InHead, then remove head_el from stack
                                     if tid == t.title {
                                         enter_raw_text(tid, attrs, scratch, ctrl, html::State.RCDATA);
                                     } else if tid == t.noframes || tid == t.style {
                                         enter_raw_text(tid, attrs, scratch, ctrl, html::State.RAWTEXT);
                                     } else if tid == t.script {
                                         enter_raw_text(tid, attrs, scratch, ctrl, html::State.ScriptData);
+                                    } else if tid == t.template {
+                                        insert_template_el(attrs, scratch);
                                     } else {
                                         insert_el(tid, attrs, scratch);
                                         open_el.pop();
@@ -1656,13 +1668,16 @@ fn build_from_source(doc: dom::Document&) {
                             }
                             if tid == t.head { return; }
                             insert_empty_el(t.body);
+                            frameset_ok = true;
                             mode = Mode.InBody;
                             continue;
                         },
                         EndTag => {
                             let tid = dom::intern(doc, html::ref_slice(input, scratch, tok.name)) as! u16;
+                            if tid == t.template { force_in_head = true; continue; }
                             if tid == t.body || tid == t.html || tid == t.br {
                                 insert_empty_el(t.body);
+                                frameset_ok = true;
                                 mode = Mode.InBody;
                                 continue;
                             }
@@ -1670,6 +1685,7 @@ fn build_from_source(doc: dom::Document&) {
                         },
                         _ => {
                             insert_empty_el(t.body);
+                            frameset_ok = true;
                             mode = Mode.InBody;
                             continue;
                         },
@@ -1692,10 +1708,14 @@ fn build_from_source(doc: dom::Document&) {
                             return;
                         },
                         Doctype => { return; },
-                        Eof => { return; },
+                        Eof => {
+                            if handle_eof_in_template() { continue; }
+                            return;
+                        },
                         StartTag => {
                             let tid = dom::intern(doc, html::ref_slice(input, scratch, tok.name)) as! u16;
                             if tid == t.html {
+                                if has_on_stack(t.template) { return; }
                                 if open_el.len > 0 {
                                     let html_node = open_el[0];
                                     for ai in attrs.len {
@@ -1709,11 +1729,12 @@ fn build_from_source(doc: dom::Document&) {
                             if tid == t.base || tid == t.basefont || tid == t.bgsound || tid == t.link ||
                                tid == t.meta || tid == t.noframes || tid == t.script || tid == t.style ||
                                tid == t.template || tid == t.title {
+                                if tid == t.template { frameset_ok = false; }
                                 force_in_head = true;
                                 continue;
                             }
                             if tid == t.body {
-                                if open_el.len < 2 || doc.nodes[open_el[1]].tag != t.body { return; }
+                                if open_el.len < 2 || doc.nodes[open_el[1]].tag != t.body || has_on_stack(t.template) { return; }
                                 frameset_ok = false;
                                 let body_node = open_el[1];
                                 for ai in attrs.len {
@@ -1724,7 +1745,7 @@ fn build_from_source(doc: dom::Document&) {
                                 return;
                             }
                             if tid == t.frameset {
-                                if open_el.len < 2 || doc.nodes[open_el[1]].tag != t.body || !frameset_ok {
+                                if open_el.len < 2 || doc.nodes[open_el[1]].tag != t.body || !frameset_ok || has_on_stack(t.template) {
                                     return;
                                 }
                                 let body_node = open_el[1];
@@ -1758,9 +1779,11 @@ fn build_from_source(doc: dom::Document&) {
                                 return;
                             }
                             if tid == t.form {
-                                if form_el != dom::NONE { return; }
+                                let in_tmpl = has_on_stack(t.template);
+                                if form_el != dom::NONE && !in_tmpl { return; }
                                 close_p_if_in_button_scope();
-                                form_el = insert_el(t.form, attrs, scratch);
+                                let fel = insert_el(t.form, attrs, scratch);
+                                if !in_tmpl { form_el = fel; }
                                 return;
                             }
                             if tid == t.li {
@@ -2011,11 +2034,17 @@ fn build_from_source(doc: dom::Document&) {
                                 return;
                             }
                             if tid == t.form {
-                                let node = form_el;
-                                form_el = dom::NONE;
-                                if node == dom::NONE || !in_scope(t.form, SCOPE_DEFAULT) { return; }
-                                generate_implied_end_tags(0);
-                                remove_from_stack(node);
+                                if !has_on_stack(t.template) {
+                                    let node = form_el;
+                                    form_el = dom::NONE;
+                                    if node == dom::NONE || !in_scope(t.form, SCOPE_DEFAULT) { return; }
+                                    generate_implied_end_tags(0);
+                                    remove_from_stack(node);
+                                } else {
+                                    if !in_scope(t.form, SCOPE_DEFAULT) { return; }
+                                    generate_implied_end_tags(0);
+                                    pop_until(t.form);
+                                }
                                 return;
                             }
                             if tid == t.p {
@@ -2115,7 +2144,10 @@ fn build_from_source(doc: dom::Document&) {
                             return;
                         },
                         Doctype => { return; },
-                        Eof => { return; },
+                        Eof => {
+                            if handle_eof_in_template() { continue; }
+                            return;
+                        },
                         StartTag => {
                             let tid = dom::intern(doc, html::ref_slice(input, scratch, tok.name)) as! u16;
                             if tid == t.caption {
@@ -2316,7 +2348,10 @@ fn build_from_source(doc: dom::Document&) {
                             return;
                         },
                         Doctype => { return; },
-                        Eof => { return; },
+                        Eof => {
+                            if handle_eof_in_template() { continue; }
+                            return;
+                        },
                         StartTag => {
                             let tid = dom::intern(doc, html::ref_slice(input, scratch, tok.name)) as! u16;
                             if tid == t.html { force_in_body = true; continue; }
@@ -2535,7 +2570,10 @@ fn build_from_source(doc: dom::Document&) {
                             return;
                         },
                         Doctype => { return; },
-                        Eof => { return; },
+                        Eof => {
+                            if handle_eof_in_template() { continue; }
+                            return;
+                        },
                         StartTag => {
                             let tid = dom::intern(doc, html::ref_slice(input, scratch, tok.name)) as! u16;
                             if tid == t.html { force_in_body = true; continue; }
@@ -2715,7 +2753,10 @@ fn build_from_source(doc: dom::Document&) {
                             return;
                         },
                         Doctype => { return; },
-                        Eof => { return; },
+                        Eof => {
+                            if handle_eof_in_template() { continue; }
+                            return;
+                        },
                         StartTag => {
                             let tid = dom::intern(doc, html::ref_slice(input, scratch, tok.name)) as! u16;
                             if tid == t.html { force_in_body = true; continue; }
@@ -2757,7 +2798,10 @@ fn build_from_source(doc: dom::Document&) {
                             return;
                         },
                         Doctype => { return; },
-                        Eof => { return; },
+                        Eof => {
+                            if handle_eof_in_template() { continue; }
+                            return;
+                        },
                         StartTag => {
                             let tid = dom::intern(doc, html::ref_slice(input, scratch, tok.name)) as! u16;
                             if tid == t.html { force_in_body = true; continue; }
@@ -2802,7 +2846,10 @@ fn build_from_source(doc: dom::Document&) {
                             return;
                         },
                         Doctype => { return; },
-                        Eof => { return; },
+                        Eof => {
+                            if handle_eof_in_template() { continue; }
+                            return;
+                        },
                         StartTag => {
                             let tid = dom::intern(doc, html::ref_slice(input, scratch, tok.name)) as! u16;
                             if tid == t.html { force_in_body = true; continue; }
@@ -2841,7 +2888,10 @@ fn build_from_source(doc: dom::Document&) {
                             mode = Mode.InBody;
                             continue;
                         },
-                        Eof => { return; },
+                        Eof => {
+                            if handle_eof_in_template() { continue; }
+                            return;
+                        },
                         _ => {
                             mode = Mode.InBody;
                             continue;

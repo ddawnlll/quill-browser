@@ -222,7 +222,7 @@ fn run_dat_file(path: const u8[:], fname: const u8[:], st: Stats&, verbose: bool
         } else {
             st.failed++;
             file_failed++;
-            if verbose && shown < 3 {
+            if verbose && shown < 40 {
                 shown++;
                 print("  FAIL [", fname, "] input=", data_buf);
                 print("    EXP:\n", exp_buf, "    GOT:\n", got_buf);
