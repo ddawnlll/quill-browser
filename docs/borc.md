@@ -33,8 +33,10 @@ Toplam: `1.688 / 1.753` (%96,29) kapsam içi geçen, `65` kalan hata, `220` XFAI
 ---
 
 ## 3. CSS & Stil (M1b'de ertelenenler)
+- **`<unicode-range-token>` (9 vaka, `component_value_list.json`):** `CourtBouillon/css-parsing-tests` içindeki eski tokenizer testi; modern CSS Syntax Level 3'te tokenizer'dan kaldırılıp `@font-face` tanımlayıcı ayrıştırmasına taşındı (XFAIL).
 - **`calc()`, `min()`, `max()`, `clamp()`:** Matematiksel CSS fonksiyonları şimdilik atlanır; M1c/M2'de eklenecek.
-- **Pseudo-elementler (`::before`, `::after`, `::first-line`, `::marker`):** Ana eleman eşleştirmesinde atlanır; M1c/M2'de üretilen kutularla birlikte eklenecek.
+- **Pseudo-elementler (`::before`, `::after`, `::first-line`, `::marker`):** Ana eleman eşleştirmesinde atlanır (`AlwaysFalse`); M1c/M2'de üretilen kutularla birlikte eklenecek.
 - **Dinamik durum sözde-sınıfları (`:hover`, `:active`, `:focus`, `:visited`, `:checked`, `:disabled`):** M1b'de her zaman `false` döner; etkileşim M2/M3'te.
-- **`@media`, `@supports`, `@layer`, `@container`:** Temel `@media screen` / `@media all` dışındaki koşullu kurallar ileride genişletilecek.
-- **Shorthand tam ayrıştırma:** `font` ve `background` bileşik shorthand'lerinin tüm nadir kombinasyonları M1c+ aşamasında genişletilecek.
+- **`@supports`, `@container`, iç içe 2+ seviye `@media`/`@layer`:** Temel `@media` (`screen`/`all`/`print`/`min-width`/`max-width`/`prefers-color-scheme`) ve `@layer` desteklenir; `@supports` ve `@container` M2'de.
+- **Form kontrolü UA stilleri (`<input>`, `<button>`, `<select>`):** Varsayılan `13.33px` / `Arial` / sistem kenarlık renkleri şimdilik sadeleştirilmiş (Wikipedia'da kalan <%0,4 farkın ana kaynağı).
+- **Layout-bağımlı `width`/`height` used value:** `getComputedStyle`'da blok elemanlar için çözülen piksel boyutları M1c layout motoruyla gelecek.

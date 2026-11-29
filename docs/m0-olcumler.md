@@ -186,3 +186,45 @@ Tembel slot tahsisi (`slot_id = NONE`, ilk `handle_of_dense` çağrısında ayr�
 | **DOM + girdi (düğüm başına)** | 80,25 B/düğüm | **65,92 B/düğüm** | **-14,33 B/düğüm** |
 | **Tepe footprint / max RSS** | **61,03 / 61,30 MiB** | **50,89 / 51,16 MiB** | **-10,14 MiB (-%16,6)** |
 | Kurulum süresi / throughput | 99,2 ms / 154,1 MiB/s | **103,3 ms / 148,0 MiB/s** | +4,1 ms |
+
+
+---
+
+## 9. M1b · CSS Syntax Level 3, Cascade ve Paylaşılan ComputedStyle Tablosu
+
+### 9.1 `css-parsing-tests` (`CourtBouillon/css-parsing-tests`, eski `SimonSapin/css-parsing-tests`)
+
+| Test dosyası | Geçen / Kapsam içi | Not |
+|---|---:|---|
+| `component_value_list.json` | **41 / 41** (%100) | 9 XFAIL: eski `<unicode-range-token>` (CSS Syntax L3'te tokenizer'dan kaldırıldı) |
+| `stylesheet.json` | **16 / 16** (%100) | — |
+| `rule_list.json` | **15 / 15** (%100) | — |
+| `declaration_list.json` | **10 / 10** (%100) | — |
+| `An+B.json` | **128 / 128** (%100) | — |
+| **Toplam** | **210 / 210** (%100) | 9 XFAIL |
+
+### 9.2 Paylaşılan `StyleTable`, Bellek ve Hız (Apple M3 Pro)
+
+`dom::Node.style: u32` alanı 32 baytlık `dom::Node` yapısının içinde yer alır (`sizeof(dom::Node) == 32 B` korundu; `dom::compact()` ile tam uyumlu). `sizeof(ComputedStyle) == 116 B`.
+
+| Sayfa | HTML + CSS | Eleman | Benzersiz stil | Benzersiz / Eleman | Stil hesap süresi | StyleTable belleği |
+|---|---:|---:|---:|---:|---:|---:|
+| `tests/sample.html` | 368 B | 11 | 8 | %72,7 | 0,10 ms | 2,0 KiB |
+| `tests/style-sample.html` | 2,1 KiB | 24 | 19 | %79,2 | 0,46 ms | 3,4 KiB |
+| Wikipedia (`en/HTML`, JS'siz) | 778 KiB + 220 KiB CSS | 7.876 | **362** | **%4,60** (21,8×) | **78,0 ms** | **48,0 KiB** |
+| `html.spec.whatwg.org` | 15,29 MiB + 48,9 KiB CSS | 341.332 | **502** | **%0,15** (680×) | **696,9 ms** | **65,1 KiB** |
+
+> Paylaşımlı tablo olmadan `html.spec.whatwg.org` için yalnızca `ComputedStyle` dizisi `341.332 × 116 B = 37,8 MiB` tutacaktı; hash tekilleştirme ile **65,1 KiB**'a (594× küçülme) indi.
+
+### 9.3 Başsız Chrome `getComputedStyle` Karşılaştırması (`bench/style-diff/compare_chrome.py`)
+
+Viewport `1280×800`, `prefers-color-scheme: light`, JS'siz aynı HTML + yerel CSS. 32 layout-bağımsız özellik (`display`, `position`, `visibility`, `white-space`, `text-align`, `color`, `background-color`, `font-size`, `font-weight`, `font-style`, `font-family`, `line-height`, `margin-*`, `padding-*`, `border-*-width/style/color`):
+
+| Sayfa | Hizalanan eleman | Genel eşleşme (32 özellik) | `display` | `color` | `background-color` | `font-size` | `font-family` | `margin-*` | `padding-*` | `border-*` | `width`/`height`\* |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `tests/sample.html` | 10 / 10 | **%100,00** (320/320) | %100 | %100 | %100 | %100 | %100 | %100 | %100 | %100 | %50,0 |
+| `tests/style-sample.html` | 23 / 23 | **%100,00** (736/736) | %100 | %100 | %100 | %100 | %100 | %100 | %100 | %100 | %21,7 |
+| Wikipedia (`en/HTML`) | 7.698 / 7.856 | **%99,62** (245.396/246.336) | %97,00 | %99,70 | %99,68 | %99,88 | %99,79 | %99,6–99,8 | %99,6–99,7 | %98,8–100 | %74,8 |
+| `html.spec.whatwg.org` (örneklem) | 5.020 / 341.332 | **%99,49** (159.819/160.640) | %99,04 | %99,28 | %99,98 | %98,73 | %99,26 | %99,9–100 | %100 | %98,9–100 | %76,2 |
+
+\* `width`/`height` farkı (`auto` vs `1280px`/`657px`), Chrome'un `getComputedStyle` içinde layout sonrası **used value** döndürmesinden kaynaklanır (M1c layout sonrası karşılaştırılacak). Kalan <%0,5 farklar ağırlıklı olarak form kontrolü UA stilleri (`<input>`/`<button>` varsayılan `font-size: 13.33px`, `padding: 1px`, `border-color`), SVG `<text>` elemanları ve `@supports`/`calc()` kurallarıdır.
