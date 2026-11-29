@@ -45,22 +45,40 @@ FULL_URLS = [
 ]
 
 BLOCKED_TRACKER_HOSTS = [
-    "doubleclick.net",
-    "*.doubleclick.net",
-    "googlesyndication.com",
-    "*.googlesyndication.com",
-    "google-analytics.com",
-    "*.google-analytics.com",
-    "googletagmanager.com",
-    "*.googletagmanager.com",
-    "googleadservices.com",
-    "*.googleadservices.com",
-    "adservice.google.com",
-    "connect.facebook.net",
-    "analytics.tiktok.com",
-    "ads.twitter.com",
-    "sentry.io",
-    "*.sentry.io",
+    # Major ad networks, trackers, telemetry & social beacons (EasyList / EasyPrivacy core)
+    "doubleclick.net", "*.doubleclick.net",
+    "googlesyndication.com", "*.googlesyndication.com",
+    "google-analytics.com", "*.google-analytics.com",
+    "googletagmanager.com", "*.googletagmanager.com",
+    "googleadservices.com", "*.googleadservices.com",
+    "adservice.google.com", "pagead2.googlesyndication.com",
+    "connect.facebook.net", "pixel.facebook.com", "*.facebook.net",
+    "analytics.tiktok.com", "ads.twitter.com", "static.ads-twitter.com",
+    "sentry.io", "*.sentry.io", "browser.sentry-cdn.com",
+    "scorecardresearch.com", "*.scorecardresearch.com",
+    "quantserve.com", "*.quantserve.com",
+    "hotjar.com", "*.hotjar.com",
+    "segment.io", "*.segment.io", "cdn.segment.com",
+    "mixpanel.com", "*.mixpanel.com",
+    "amplitude.com", "*.amplitude.com",
+    "clarity.ms", "*.clarity.ms",
+    "newrelic.com", "*.newrelic.com", "bam.nr-data.net",
+    "datadoghq.com", "*.datadoghq.com",
+    "criteo.com", "*.criteo.com", "criteo.net", "*.criteo.net",
+    "taboola.com", "*.taboola.com",
+    "outbrain.com", "*.outbrain.com",
+    "amazon-adsystem.com", "*.amazon-adsystem.com",
+    "adnxs.com", "*.adnxs.com",
+    "rubiconproject.com", "*.rubiconproject.com",
+    "pubmatic.com", "*.pubmatic.com",
+    "openx.net", "*.openx.net",
+    "casalemedia.com", "*.casalemedia.com",
+    "demdex.net", "*.demdex.net",
+    "krxd.net", "*.krxd.net",
+    "optimizely.com", "*.optimizely.com",
+    "fullstory.com", "*.fullstory.com",
+    "intercom.io", "*.intercom.io",
+    "hubspot.com", "*.hubspot.com",
 ]
 
 
@@ -128,7 +146,7 @@ def collect_process_tree(root_pid: int, profile_dir: str) -> list[dict]:
     return rows
 
 
-def build_flags(profile: str, profile_dir: str, headless: bool) -> list[str]:
+def build_flags(profile: str, profile_dir: str, headless: bool, extension_dir: str | None = None) -> list[str]:
     flags = [
         f"--user-data-dir={profile_dir}",
         "--no-first-run",
@@ -150,6 +168,12 @@ def build_flags(profile: str, profile_dir: str, headless: bool) -> list[str]:
             "--disable-features=SitePerProcess,IsolateOrigins,StrictOriginIsolation",
             f"--host-resolver-rules={host_rules}",
         ])
+        if extension_dir:
+            ext_abs = os.path.abspath(extension_dir)
+            flags.extend([
+                f"--disable-extensions-except={ext_abs}",
+                f"--load-extension={ext_abs}",
+            ])
     return flags
 
 
@@ -161,6 +185,7 @@ def run_profile(
     interactive: bool,
     headless: bool,
     keep_dir: str | None,
+    extension_dir: str | None = None,
 ) -> dict:
     if keep_dir:
         os.makedirs(keep_dir, exist_ok=True)
@@ -170,7 +195,7 @@ def run_profile(
         profile_dir = tempfile.mkdtemp(prefix=f"quill-e1-{profile}-")
         cleanup = True
 
-    cmd = [chrome_bin, *build_flags(profile, profile_dir, headless), *urls]
+    cmd = [chrome_bin, *build_flags(profile, profile_dir, headless, extension_dir), *urls]
     print(f"\n=== Profil: {profile} ({len(urls)} sekme) ===")
     proc = subprocess.Popen(
         cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
@@ -240,6 +265,7 @@ def main():
     ap.add_argument("--settle", type=int, default=12, help="Otomatik modda bekleme suresi (sn)")
     ap.add_argument("--headless", action="store_true", help="Headless modda calistir (yalnizca static10)")
     ap.add_argument("--profile-root", default=None, help="Kalici profil dizini (full modda oturum saklamak icin)")
+    ap.add_argument("--extension", default=None, help="policy profiline yuklenecek MV3 icerik engelleyici dizini (orn. uBlock Origin Lite)")
     ap.add_argument("--out", default="bench/e1-chromium/results_e1.csv", help="CSV cikti yolu")
     args = ap.parse_args()
 
@@ -252,7 +278,7 @@ def main():
     for prof in ("default", "policy"):
         pdir = os.path.join(args.profile_root, prof) if args.profile_root else None
         results.append(
-            run_profile(chrome_bin, prof, urls, args.settle, interactive, args.headless and not interactive, pdir)
+            run_profile(chrome_bin, prof, urls, args.settle, interactive, args.headless and not interactive, pdir, args.extension)
         )
 
     d_mb = results[0]["total_rss_mb"]

@@ -60,7 +60,7 @@ Bu soru, tarayıcı belleğinin tarayıcının kendi kodundan geldiğini varsaya
 
 Başarı güzel bir mimari çizim değildir. Başarı, **tek bir sayıdır**:
 
-> **Bellek sözleşmesi:** Discord + YouTube + 10 arka plan sekmesi açıkken Quill'in toplam belleği, aynı makinede aynı senaryoyu çalıştıran Chromium'un ölçülen değerinin belirli bir oranının altında kalmalıdır.
+> **Bellek sözleşmesi:** Discord + YouTube + 10 arka plan sekmesi açıkken Quill'in toplam belleği, aynı makinede aynı senaryoyu çalıştıran **politikalı Chromium**'un (JIT kapalı, kısıtlı süreç havuzu, site izolasyonu kapalı, içerik engelleme açık — bkz. §11 E1) ölçülen değerinin belirli bir oranının altında kalmalıdır. Karşılaştırma ölçütü varsayılan değil, **politikalı Chromium**'dur; böylece Quill yalnızca politika değişikliğiyle zaten kazanılabilecek payı kendine yazmaz, çekirdek mimarisinin gerçek katkısını kanıtlar.
 
 - Oranın kendisi `AÇIK_SORU`'dur ve Deney E1'den (bkz. §11) sonra belirlenir.
 - Kullanıcı tarafından hissedilen yükleme süresi Chromium'a göre belirgin şekilde kötüleşmemelidir. Eşik `AÇIK_SORU`.
@@ -76,7 +76,7 @@ Aşağıdaki ilkeler `KİLİTLİ_İLKE` olarak işaretlidir. Bunlardan birini de
 |---|---|---|
 | **İ1** | **Varsayılan hal bırakmaktır.** | Bir şeyi bellekte tutmak gerekçe ister, bırakmak istemez. |
 | **İ2** | **Yaşayan tek şey görünen şeydir.** | Tam canlı olan yalnızca öndeki sekmedir. İstisnalar açıkça işaretlenir. |
-| **İ3** | **Bellek bir sözleşmedir, sonuç değil.** | Tarayıcının bir toplam bütçesi vardır ve bu bütçe kullanıcıya görünür. |
+| **İ3** | **Bellek bir sözleşmedir, sonuç değil.** | Tarayıcının bir toplam bütçesi vardır ve bu bütçe kullanıcıya görünür. Kıyas ölçütü varsayılan değil, **politikalı Chromium**'dur. |
 | **İ4** | **En hızlı kod, çalışmayan koddur.** | Reklam, izleyici ve spekülatif yükleme hiç başlamaz. |
 | **İ5** | **RAM çalışma alanıdır, depo değil.** | Önbellekler diske gider. RAM'de yalnızca şu an kullanılan durur. |
 | **İ6** | **Veri bitişiktir.** | Pointer yerine indeks, dağınık nesne yerine dizi. |
@@ -271,6 +271,8 @@ Düğüm (hedef: 32 bayt)
 ```
 
 `GEÇİCİ_KARAR`: Düğüm başına 32 bayt hedeflenir. Etiket adları ve özellik adları tekilleştirilir (interning). Aynı hesaplanmış stile sahip elemanlar tek bir stil kaydını paylaşır.
+
+`GEÇİCİ_KARAR` (sıfır-kopya bedeli): Akış halinde tokenizer entity/normalizasyon içermeyen metin ve öznitelik değerlerini kopyalamadan doğrudan ham girdi tamponuna `(offset, len)` ile işaret edebilir. Bu yaklaşımın bedeli, bu dilimler kullanıldığı sürece **girdi tamponunun sayfanın ömrü boyunca bellekte kalmasıdır** (ya da tree builder yalnızca canlı metinleri `text_buf`'a kopyalayıp girdi tamponunu parse biter bitmez bırakır). Hangisinin gerçek sayfalarda daha az RSS ürettiği M1/M2'de ölçülerek kesinleştirilir.
 
 ### Asıl zor problem: uzun yaşayan sayfalar
 

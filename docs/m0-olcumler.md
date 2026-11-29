@@ -32,6 +32,18 @@
 
 > Teorik alt sınır (`girdi 15,29 MiB + DOM 41,39 MiB = 56,68 MiB`) ile ölçülen tepe footprint (`58,19 MiB`) arasındaki fark yalnızca **1,51 MiB (%2,6)** düzeyindedir. Tam hat hızlanmasının büyük bölümü akış + `builder.goose`'ta O(1) `stack_last_child` izlemesinden gelir (`sizeof(Node)` 32 baytta kaldı).
 
+#### `html.spec.whatwg.org` Tepe Bellek Dökümü (58,19 MiB footprint)
+| Bileşen | Bayt | MiB | Pay |
+|---|---|---|---|
+| Girdi tamponu (`input`) | 16.031.263 | 15,29 | %26,3 |
+| Düğümler (`nodes[]`, 740.579 × 32 B) | 23.698.528 | 22,60 | %38,8 |
+| Metin tamponu (`text_buf`) | 10.637.978 | 10,15 | %17,4 |
+| Tutamaç tablosu (`slots[]`, 740.579 × 8 B) | 5.924.632 | 5,65 | %9,7 |
+| Öznitelikler (`attrs[]`, 260.925 × 12 B) | 3.131.100 | 2,99 | %5,1 |
+| Tekilleştirilmiş string havuzu (167 string) | 5.549 | 0,01 | <%0,1 |
+| Diğer (çalıştırılabilir, Goose runtime, yığın) | ~1.585.686 | ~1,51 | %2,6 |
+| **Toplam (ölçülen peak footprint)** | **61.014.736** | **58,19** | **%100** |
+
 ---
 
 ## 2. İndeksli DOM (`core/dom/`)
@@ -90,13 +102,13 @@ Senaryo ([e2_v2_dom_churn.goose](file:///Users/hootie/src/quill/bench/e2-dom-chu
 |---|---|
 | Toplam süre (20.000 adım, 39.000 mesaj) | 1.196,0 ms |
 | Dış tutamaç doğrulaması (her sıkıştırma sonrası) | **847/847 canlı doğru, 10.771/10.771 ölü reddedildi** |
-| Sıkıştırma süresi (5 sıkıştırma, 49K → 21K düğüm) | **ort. 197,60 µs · maks. 236,00 µs** |
-| Kullanılan DOM belleği (sıkıştırma öncesi → sonrası) | 3.522.275 B → **1.550.193 B** (-%56,0) |
-| Yüksek su işareti (HWM kapasite: `dom` / `nodes`) | 3.627.477 B / 1.568.064 B (sabit kalır) |
-| **Canlı OS RSS (sıkıştırma öncesi → sonrası)** | **6.291.456 B → 6.291.456 B (`delta = 0 B`)** |
-| **Rastgele erişimli tutamaç bedeli (21K düğüm, 10M okuma)** | Doğrudan: `0,499 ns/op`, Tutamaç: `1,264 ns/op` (**`+0,765 ns/op`**) |
+| Sıkıştırma süresi (5 sıkıştırma, 49K → 21K düğüm, `trim_memory` dahil) | **ort. 420,20 µs · maks. 573,00 µs** (trim'siz: 197,60 / 236,00 µs) |
+| Kullanılan DOM belleği (sıkıştırma öncesi → sonrası) | 3.522.275 B → **1.549.941 B** (-%56,0) |
+| Yüksek su işareti (HWM kapasite: `dom` / `nodes`) | 3.627.477 B / 1.568.064 B |
+| **Canlı OS RSS (trim öncesi politika → trim politikası sonrası)** | Trim'siz: `6,00 → 6,00 MiB (0 B)` · **Trim ile: `6.176.768 → 4.145.152 B (-1,94 MiB)`** |
+| **Rastgele erişimli tutamaç bedeli (21K düğüm, 10M okuma)** | Doğrudan: `0,498 ns/op`, Tutamaç: `1,264 ns/op` (**`+0,766 ns/op`**) |
 
-> **Önemli bulgu (kapasite ve RSS):** Goose'un sanal bellek veri stack'lerinde `resize()`/`clear()` yalnızca stack işaretçisini geri çeker; fiziksel sayfalar işletim sistemine kendiliğinden iade **edilmez** (`rss_bytes` sıkıştırma sonrası 0 bayt düşüyor). Ayrıca `slots[]` (49.002 giriş = 392 KiB) kararlı `slot_id` sözleşmesi gereği tepe canlı düğüm sayısında kalır. Fiziksel sayfaları OS'e geri vermek için Goose stdlib'indeki `os::trim_memory()` (`madvise(MADV_DONTNEED)`) çağrısı gerekir (onay sonrası politika eklenecek).
+> **Küçültme politikası doğrulandı:** `dom::compact(doc)` serbest kalan alan `max(256 KiB, tepe × %25)` eşiğini aştığında `os::trim_memory()` çağırır; `dom::on_tab_frozen(doc)` her zaman çağırır; kuyruktaki boş `slots[]` girişleri `min_new_generation` ile ABA-güvenli biçimde kırpılır. E2 v2'de her burst sıkıştırması sonrası OS RSS `-1,52` ile `-1,94 MiB` arasında doğrudan düştü (`test_trim_memory_and_tail_slot_aba` canlı verinin bozulmadığını doğruluyor).
 
 ---
 
@@ -112,4 +124,5 @@ Script: [run_e1.py](file:///Users/hootie/src/quill/bench/e1-chromium/run_e1.py) 
 | **`policy`** (JIT kapalı + limit=2 + SI kapalı + tracker engel) | **1.204,41 MiB** | 10,0 | 6,0 | 227,3 MiB | 97,1 MiB | 764,2 MiB |
 | **Fark** | **-913,13 MiB (-%43,1)** | -9,0 | -9,0 | -9,5 MiB | -2,2 MiB | -900,3 MiB |
 
-> **Not:** `policy` profilinde renderer sayısı 15'ten 6'ya düştü ama 2'ye inmedi; bu, monograf §11'deki *"bayraklar tek başına bütün izolasyonu kapatmayabilir, `chrome://process-internals`'tan doğrulanmalı"* notunu doğruluyor. Tam Discord + YouTube + 10 sekme senaryosu `run_e1.py --scenario full` ile etkileşimli çalıştırılmaya hazır.
+> **İçerik engelleme notu:** `static10` koşusunda uBlock Origin Lite gibi ayrı bir eklenti süreci yüklenmedi; yerine `--host-resolver-rules` ile DNS düzeyinde reklam/izleyici alan adları engellendi (ve `static10` sayfaları çoğunlukla reklamsız teknik kaynaklardır). Tam senaryoda (Discord + YouTube) `--extension <ubol-dizini>` ile gerçek MV3 içerik engelleyici de yüklenebilir.
+> **Site Isolation notu:** `policy` profilinde renderer sayısı 15'ten 6'ya düştü ama 2'ye inmedi; bu, monograf §11'deki *"bayraklar tek başına bütün izolasyonu kapatmayabilir, `chrome://process-internals`'tan doğrulanmalı"* notunu doğruluyor. Tam senaryo `run_e1.py --scenario full` ile etkileşimli çalıştırılmaya hazır.
