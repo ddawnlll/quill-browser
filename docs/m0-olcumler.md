@@ -126,3 +126,27 @@ Script: [run_e1.py](file:///Users/hootie/src/quill/bench/e1-chromium/run_e1.py) 
 
 > **İçerik engelleme notu:** `static10` koşusunda uBlock Origin Lite gibi ayrı bir eklenti süreci yüklenmedi; yerine `--host-resolver-rules` ile DNS düzeyinde reklam/izleyici alan adları engellendi (ve `static10` sayfaları çoğunlukla reklamsız teknik kaynaklardır). Tam senaryoda (Discord + YouTube) `--extension <ubol-dizini>` ile gerçek MV3 içerik engelleyici de yüklenebilir.
 > **Site Isolation notu:** `policy` profilinde renderer sayısı 15'ten 6'ya düştü ama 2'ye inmedi; bu, monograf §11'deki *"bayraklar tek başına bütün izolasyonu kapatmayabilir, `chrome://process-internals`'tan doğrulanmalı"* notunu doğruluyor. Tam senaryo `run_e1.py --scenario full` ile etkileşimli çalıştırılmaya hazır.
+
+---
+
+## 6. M1a · Tam WHATWG HTML5 Tree Construction (`core/dom/builder.goose`)
+
+Tek geçişli akışlı tokenizer (`html::tokenize_stream` + `StreamControl&`) → tam WHATWG 13.2.6 ağaç kurucu (`sizeof(Node) == 32` korundu).
+
+### Doğruluk (`html5lib-tests/tree-construction`, commit `9329e64694`, 57 `.dat` dosyası)
+| Kategori | Sayı |
+|---|---|
+| **Kapsam içi geçen** | **`1.257 / 1.283` (%97,97)** |
+| Kapsam içi kalan hata | `26` (çoğunluğu `<select>` yeni HTML5 içerik modeli `webkit02.dat`: 11, birkaç uç vaka) |
+| **Beklenen başarısızlık (`XFAIL`)** | **`509`** (`#script-on`: 8, `#document-fragment`: 192, SVG/MathML yabancı ad alanı: 199, `<template>`: 110) |
+| **Toplam** | **1.792** |
+
+### Büyük Dosya Performansı (`html.spec.whatwg.org`, 15,29 MiB)
+| Metrik | Basitleştirilmiş builder (M0.5) | Tam WHATWG tree builder (M1a) |
+|---|---|---|
+| Süre / Throughput | 47,9 ms / 319,0 MiB/s | **99,2 ms / 154,1 MiB/s** |
+| Düğüm sayısı (`sizeof(Node)`) | 740.579 (32 B) | **740.579 (32 B)** |
+| DOM belleği | 41,39 MiB (43.397.787 B) | **41,39 MiB (43.398.892 B)** |
+| Tepe footprint / max RSS | 58,19 / 58,41 MiB | **61,03 / 61,30 MiB** |
+
+> +2,84 MiB fark, yalnızca `build_document` sırasında O(1) ekleme için tutulan geçici `last_ch: u32[740579]` (2,82 MiB) dizisinden gelir ve `build_document` dönüşünde tek pointer atamasıyla serbest kalır.
